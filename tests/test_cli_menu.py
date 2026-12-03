@@ -130,7 +130,7 @@ def test_more_options_contains_inspection_setup_and_back(monkeypatch):
     monkeypatch.setattr(cli, "_ask_select", choose)
     monkeypatch.setattr(cli, "_url_prompt", lambda: "FORM_URL")
     monkeypatch.setattr(cli, "_run_inspect", lambda url: calls.append(("inspect", url)))
-    monkeypatch.setattr(cli.doctor, "callback", lambda: calls.append(("doctor",)))
+    monkeypatch.setattr(cli, "_check_setup", lambda: calls.append(("doctor",)))
     cli._wizard()
     assert choices_seen[1] == (
         "More options",

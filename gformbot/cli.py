@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import click
 from rich.console import Console
@@ -50,6 +51,7 @@ console = Console(highlight=False, safe_box=True)
 _INQUIRER = interactive_input() and interactive_input(sys.stdout)
 _CONTINUE_BATCHES = "Continue batches"
 _MEDIA_LINKS = "Show media links"
+_API_SETTINGS = "gformbot.api_settings"
 
 
 @dataclass
@@ -674,7 +676,21 @@ def _generate(config, reference=None, instructions="", **options):
     from .chatgpt_http import ChatHTTPError
     from .generation import Generation, ReviewBlockedError
 
-    if options.get("draft") is None:
+    draft = options.get("draft")
+    selected, key = _api_settings()
+    if key is not None:
+        options["key_guard"] = key.guard
+    api = selected
+    if draft is not None:
+        from .api_options import ApiOptions
+
+        saved = draft.options
+        api = ApiOptions.from_dict(saved["api"]) if "api" in saved else None
+    if api is not None:
+        options["api_options"] = api
+        if selected is not None and selected.credential_scope == api.credential_scope:
+            options["api_key"] = key
+    if draft is None:
         instructions, observations = _media_instructions(instructions)
         if observations:
             from .generation_quality import Quality
@@ -689,9 +705,18 @@ def _generate(config, reference=None, instructions="", **options):
         "on_wait", lambda seconds: _info(f"ChatGPT is slowing requests. Waiting {seconds:.1f}s.")
     )
     live = console.is_terminal and not console.is_dumb_terminal and interactive_input(console.file)
-    _info(
-        "Generating with ChatGPT over HTTPS. Form context, instructions, and reference examples will be sent as text."
-    )
+    if api is None:
+        _info(
+            "Generating with ChatGPT over HTTPS. Form context, instructions, and reference examples will be sent as text."
+        )
+    else:
+        notice = (
+            f"Using {api.spec.label} ({api.model}). Form context, instructions, and guide examples may be sent to "
+            f"{urlsplit(api.url).netloc}. Requests can incur charges."
+        )
+        if key is not None:
+            key.guard(notice)
+        _info(notice)
     guided = wizard_navigation.get()
     while True:
         attempt = options.copy()
@@ -1582,7 +1607,7 @@ def _more_options():
                 except ValueError as exc:
                     console.print(Text(str(exc), style="yellow"))
             elif task == "doctor":
-                doctor.callback()
+                _check_setup()
             elif task == "activity":
                 try:
                     _activity_menu()
@@ -1946,6 +1971,223 @@ def preview(file):
         raise ValueError(f"Could not open {path}. Set a default application for JSON files.")
 
 
+def _api_settings():
+    ctx = click.get_current_context(silent=True)
+    return ctx.meta.get(_API_SETTINGS, (None, None)) if ctx is not None else (None, None)
+
+
+def _read_api_key(current):
+    from getpass import GetPassWarning, getpass
+    from warnings import catch_warnings, simplefilter
+
+    from .api_key import ApiKey
+
+    if not interactive_input():
+        raise ValueError("Hidden input needs an interactive terminal.")
+    action = "keep the current key" if current is not None else "cancel"
+    with catch_warnings():
+        simplefilter("error", GetPassWarning)
+        while True:
+            try:
+                value = getpass(f"API key (hidden, Enter to {action}): ")
+            except (GetPassWarning, OSError):
+                raise ValueError("Hidden input is unavailable in this terminal.") from None
+            finally:
+                discard_pending_input()
+            try:
+                return ApiKey(value) if value else current
+            except ValueError as exc:
+                _info(str(exc))
+
+
+def _ask_api_field(message, validate, default=""):
+    while True:
+        value = _ask_text(message, default)
+        try:
+            return validate(value) or value
+        except ValueError as exc:
+            _info(str(exc))
+
+
+def _choose_api(current, key, vault=None):
+    from .api_options import PROVIDERS, ApiOptions, _endpoint_url, _reasoning_value, _validate_model
+
+    choice = _ask_select(
+        "API provider",
+        [_choice(identifier, provider.label) for identifier, provider in PROVIDERS.items()]
+        + [_choice("back", "Back")],
+        default=current.provider if current is not None else None,
+    )
+    if choice == "back":
+        return None
+    existing = current if current is not None and current.provider == choice else None
+    steps = []
+    if not PROVIDERS[choice].url:
+        steps.append(
+            lambda _: _ask_api_field(
+                "Full HTTPS API endpoint",
+                lambda value: _endpoint_url(choice, value),
+                existing.endpoint if existing else "",
+            )
+        )
+
+    def validate_reasoning(value):
+        level = _reasoning_value(choice, value)
+        if not isinstance(level, str):
+            return value
+        level = level.lower()
+        # JSON settings still accept provider-specific values and future effort names.
+        if level not in {
+            "auto",
+            "default",
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        }:
+            raise ValueError(
+                "Enter a reasoning level such as low, medium, or high, a token budget, or JSON options."
+            )
+        return level
+
+    steps.extend(
+        (
+            lambda _: _ask_api_field(
+                "Model ID or deployment name",
+                lambda value: _validate_model(choice, value),
+                existing.model if existing else "",
+            ),
+            lambda _: _ask_api_field(
+                "Reasoning level, token budget, or API options JSON (optional)", validate_reasoning
+            ),
+        )
+    )
+    *endpoint, model, reasoning = prompt_steps(*steps)
+    selected = ApiOptions(choice, model, reasoning=reasoning, endpoint=endpoint[0] if endpoint else "")
+    return _select_api_key(selected, current, key, vault)
+
+
+def _select_api_key(selected, current, key, vault):
+    from .api_vault import remember_profile
+
+    destination = urlsplit(selected.url).netloc
+    if key is not None:
+        key.guard(unquote(selected.url))
+    if selected.provider in {"custom", "custom-responses"} and not _ask_confirm(
+        f"Send API requests and your key to {selected.url}?"
+    ):
+        return None
+    previous = key if current is not None and current.credential_scope == selected.credential_scope else None
+    saved = None
+    if vault is not None:
+        try:
+            saved = vault.load(selected)
+        except ValueError as exc:
+            _info(str(exc))
+    if saved is not None:
+        choices = [_choice("use", "Use saved key")]
+        if previous is not None:
+            choices.insert(0, _choice("keep", "Keep the current session key"))
+        action = _ask_select(
+            "API key",
+            [
+                *choices,
+                _choice("new", "Enter a new key"),
+                _choice("forget", "Forget saved key"),
+                _choice("back", "Back"),
+            ],
+            default="keep" if previous is not None else "use",
+        )
+        if action == "forget":
+            _forget_api_key(selected, vault)
+            return None
+        if action == "back":
+            return None
+    else:
+        action = "new"
+    _info(f"Your key will be sent to {destination} for AI requests. Usage can incur charges.")
+    selected_key = {"use": saved, "keep": previous}.get(action)
+    if action == "new":
+        selected_key = _read_api_key(previous if saved is None else None)
+    if selected_key is None:
+        return None
+    selected_key.guard(
+        json.dumps((selected.to_dict(), selected.reasoning_value, unquote(selected.url)), ensure_ascii=False)
+    )
+    if sys.platform == "win32" and vault is None:
+        _info(
+            'To remember keys on Windows, install the optional extra with python -m pip install "gformbot[vault]".'
+        )
+    if (
+        action == "use"
+        or vault is not None
+        and _ask_confirm("Remember this API key in Windows Credential Manager?")
+    ):
+        try:
+            if action != "use":
+                vault.save(selected, selected_key)
+            remember_profile(selected)
+        except ValueError as exc:
+            _info(str(exc))
+            _info("API setup is active for this session.")
+    return selected, selected_key
+
+
+def _forget_api_key(profile, vault):
+    from .api_vault import clear_profile
+
+    if _ask_confirm(f"Forget the saved key for {profile.spec.label}?"):
+        vault.forget(profile)
+        current, _ = _api_settings()
+        if current is not None and current.credential_scope == profile.credential_scope:
+            click.get_current_context().meta.pop(_API_SETTINGS, None)
+        clear_profile(profile)
+        _info("Saved API key removed.")
+
+
+def _check_setup():
+    from .api_vault import last_profile, open_vault
+
+    ctx = click.get_current_context()
+    vault = open_vault()
+    while True:
+        doctor.callback()
+        current, key = _api_settings()
+        saved = last_profile() if vault is not None else None
+        if current is None:
+            choices = [_choice("api", "Use my own API")]
+        else:
+            choices = [_choice("api", "Change API settings"), _choice("guest", "Use built-in generation")]
+        if saved is not None:
+            choices.insert(0, _choice("saved", f"Use saved API ({saved.spec.label})"))
+            choices.append(_choice("forget", "Forget saved API key"))
+        try:
+            action = _ask_select("Check setup", [*choices, _choice("back", "Back")], default="back")
+            if action == "back":
+                return
+            if action == "guest":
+                ctx.meta.pop(_API_SETTINGS, None)
+            elif action == "forget":
+                _forget_api_key(saved, vault)
+            else:
+                selection = (
+                    _select_api_key(saved, current, key, vault)
+                    if action == "saved"
+                    else _choose_api(current, key, vault)
+                )
+                if selection is not None:
+                    ctx.meta[_API_SETTINGS] = selection
+        except PromptBack:
+            return
+        except (EOFError, KeyboardInterrupt):
+            _info("API setup cancelled.")
+        except ValueError as exc:
+            _info(str(exc))
+
+
 @cli.command()
 @click.option("--check", is_flag=True, help="Return an error if a required local prerequisite is missing.")
 def doctor(check=False):
@@ -1957,6 +2199,11 @@ def doctor(check=False):
     table.add_column("Result")
     table.add_row("Python", sys.version.split()[0])
     table.add_row("Execution", "Direct HTTP")
+    api, key = _api_settings()
+    table.add_row("AI provider", api.spec.label if api is not None else "ChatGPT guest")
+    table.add_row("API key", "Set (this session)" if key is not None else "None")
+    if api is not None:
+        table.add_row("AI model", Text(api.model))
     missing = []
     for module, label, required in (
         ("urllib3", "HTTP client", True),

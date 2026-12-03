@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.5
+
+- Use your own AI provider, model, and optional reasoning settings from **More options → Check setup**. Built-in generation stays the default, with the same batching, validation, and repair steps.
+- Enter keys through a hidden prompt. On Windows, install the optional `vault` extra to remember keys in Windows Credential Manager, reuse a saved setup, or forget a key from the wizard.
+- Resume API drafts with the original provider, endpoint, and model settings. Drafts never store the key.
+
 ## 0.4.4
 
 - Quick submit uses the same preparation and checks as the normal wizard, then sends the full batch automatically. Both wizards accept a pasted CSV path or the file picker.

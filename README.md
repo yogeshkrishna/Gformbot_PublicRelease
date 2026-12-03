@@ -73,6 +73,16 @@ Choose **Start a new form** to see the form introduction and questions before ch
 
 </details>
 
+### Use your own AI API
+
+Built-in generation uses ChatGPT’s guest service by default. To use your own key, choose **More options → Check setup → Use my own API**. Pick a provider and enter a text-generation model ID. You can also set a reasoning level, a token budget where supported, or JSON model options. Leave that field blank to use the model’s defaults.
+
+Choose OpenAI, Claude, Gemini, Groq, OpenRouter, xAI, DeepSeek, Mistral, Azure OpenAI, or Amazon Bedrock. For another service, select **Custom Chat Completions** or **Custom Responses**, enter its full OpenAI-compatible HTTPS endpoint, and confirm the destination before entering a key. Azure and Bedrock also ask for a resource endpoint.
+
+Key entry is hidden. By default, the key is usable for the current session. On Windows, `python -m pip install "gformbot[vault]"` enables **Remember this API key in Windows Credential Manager**. Next time, choose **Use saved API** under **Check setup**. **Forget saved API key** removes the last saved key, and **Use built-in generation** switches back to the default. Other platforms use session-only entry.
+
+Drafts keep their model, settings, and endpoint, so resuming an API draft requires a key for that original provider and endpoint. The usual batch limits, validation, and repair steps apply. Each API request can count toward your provider’s usage or billing.
+
 ## Supported forms
 
 GFormBot works with **public Google Forms that accept anonymous responses**. It follows section routing for each answer set, including skipped sections and early submission. It checks the questions on that route and stops if the route is unclear or loops.
@@ -129,12 +139,12 @@ Run these after `python -m gformbot` or `gformbot`. Add `--help` after a command
 - **The file picker doesn’t open.** Paste the CSV path into the wizard. The picker itself needs Tk and a desktop session.
 - **Google asks you to sign in.** Check the form’s publishing and access settings. The form must accept anonymous responses.
 - **A CSV answer was rejected.** Check the row and field in the error, then match the form’s option labels or date format exactly.
-- **AI generation is unavailable.** The guest service can limit or deny access. Reopen the saved draft when it’s available or prepare answers from a CSV.
+- **AI generation paused.** The guest service can limit access. If you chose your own API, check model access, the key, and your provider quota. Reopen the saved draft or use a CSV.
 - **Need to go back in the wizard?** Press Backspace twice. In a text field, clear it first.
 
 ## Data and privacy
 
-Inspection and submission talk directly to Google over HTTPS. The visual response editor runs locally and opens in your default browser. AI mode uses ChatGPT’s unofficial guest service and can send form text, instructions, and guide examples. CSV and saved-plan workflows can run without AI.
+Inspection and submission talk directly to Google over HTTPS. The visual response editor runs locally in your default browser. AI mode sends form text, instructions, and relevant guide or answer data to the active provider. Providers apply their own retention policies. CSV and saved-plan workflows can run without AI.
 
 Plans, drafts, activity logs, and the submission journal are local files and may contain answers or form details. Keep those files private and label synthetic responses when sharing results or combining them with real submissions.
 

@@ -19,6 +19,7 @@ from .state import atomic_json
 
 _KIND = "gformbot-ai-draft"
 _VERSION = 2
+_API_VERSION = 3
 _MAX_BYTES = 32 * 1024 * 1024
 _FIELDS = {
     "kind",
@@ -177,14 +178,14 @@ def _migrate_review_related(state):
 
 def _validate_state(state, version, config, known):
     fields = {"profiles"}
-    if version == _VERSION:
+    if version >= _VERSION:
         fields |= {"strategy", "review", "setup"}
     if not isinstance(state, dict) or set(state) != fields:
         raise ValueError("AI draft progress is invalid.")
     strategy = _strategy(state)
     if strategy not in ("flat", "partition"):
         raise ValueError("AI draft generation strategy is invalid.")
-    if version == _VERSION:
+    if version >= _VERSION:
         setup = state["setup"]
         if not isinstance(setup, dict):
             raise ValueError("AI draft generation setup is invalid.")
@@ -231,8 +232,8 @@ def _validate(payload):
     if (
         payload["kind"] != _KIND
         or type(version) is not int
-        or version not in (1, _VERSION)
-        or ("options" in payload) != (version == _VERSION)
+        or version not in (1, _VERSION, _API_VERSION)
+        or ("options" in payload) != (version >= _VERSION)
     ):
         raise ValueError("Unsupported AI draft format.")
     if payload["checksum"] != _digest({k: v for k, v in payload.items() if k != "checksum"}):
@@ -257,6 +258,12 @@ def _validate(payload):
         or type(options.get("allow_partial", False)) is not bool
     ):
         raise ValueError("AI draft generation options are invalid.")
+    if ("api" in options) != (version == _API_VERSION) or "provider" in options:
+        raise ValueError("Unsupported AI draft provider settings.")
+    if version == _API_VERSION:
+        from .api_options import ApiOptions
+
+        ApiOptions.from_dict(options["api"])
     known = {str(q.index) for q in config.questions}
     for name in ("reference", "partials"):
         rows = payload[name]
@@ -405,9 +412,11 @@ class Draft:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = (directory / f"{identity}.json").absolute()
         modern = options is not None or isinstance(state, dict) and "strategy" in state
+        # Older releases must not read an API draft as a built-in generation draft.
+        version = _API_VERSION if options is not None and "api" in options else _VERSION if modern else 1
         payload = {
             "kind": _KIND,
-            "version": _VERSION if modern else 1,
+            "version": version,
             "identity": identity,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "owner_path": str(path),
