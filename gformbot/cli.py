@@ -2009,7 +2009,7 @@ def _ask_api_field(message, validate, default=""):
             _info(str(exc))
 
 
-def _choose_api(current, key):
+def _choose_api(current, key, vault=None):
     from .api_options import PROVIDERS, ApiOptions, _endpoint_url, _reasoning_value, _validate_model
 
     choice = _ask_select(
@@ -2067,41 +2067,119 @@ def _choose_api(current, key):
     )
     *endpoint, model, reasoning = prompt_steps(*steps)
     selected = ApiOptions(choice, model, reasoning=reasoning, endpoint=endpoint[0] if endpoint else "")
+    return _select_api_key(selected, current, key, vault)
+
+
+def _select_api_key(selected, current, key, vault):
+    from .api_vault import remember_profile
+
     destination = urlsplit(selected.url).netloc
-    if choice in {"custom", "custom-responses"} and not _ask_confirm(
-        f"Send API requests and your key to {destination}?"
+    if key is not None:
+        key.guard(unquote(selected.url))
+    if selected.provider in {"custom", "custom-responses"} and not _ask_confirm(
+        f"Send API requests and your key to {selected.url}?"
     ):
         return None
+    previous = key if current is not None and current.credential_scope == selected.credential_scope else None
+    saved = None
+    if vault is not None:
+        try:
+            saved = vault.load(selected)
+        except ValueError as exc:
+            _info(str(exc))
+    if saved is not None:
+        choices = [_choice("use", "Use saved key")]
+        if previous is not None:
+            choices.insert(0, _choice("keep", "Keep the current session key"))
+        action = _ask_select(
+            "API key",
+            [
+                *choices,
+                _choice("new", "Enter a new key"),
+                _choice("forget", "Forget saved key"),
+                _choice("back", "Back"),
+            ],
+            default="keep" if previous is not None else "use",
+        )
+        if action == "forget":
+            _forget_api_key(selected, vault)
+            return None
+        if action == "back":
+            return None
+    else:
+        action = "new"
     _info(f"Your key will be sent to {destination} for AI requests. Usage can incur charges.")
-    previous = (
-        key if existing is not None and existing.credential_scope == selected.credential_scope else None
-    )
-    new_key = _read_api_key(previous)
-    if new_key is None:
+    selected_key = {"use": saved, "keep": previous}.get(action)
+    if action == "new":
+        selected_key = _read_api_key(previous if saved is None else None)
+    if selected_key is None:
         return None
-    new_key.guard(
+    selected_key.guard(
         json.dumps((selected.to_dict(), selected.reasoning_value, unquote(selected.url)), ensure_ascii=False)
     )
-    return selected, new_key
+    if sys.platform == "win32" and vault is None:
+        _info(
+            'To remember keys on Windows, install the optional extra with python -m pip install "gformbot[vault]".'
+        )
+    if (
+        action == "use"
+        or vault is not None
+        and _ask_confirm("Remember this API key in Windows Credential Manager?")
+    ):
+        try:
+            if action != "use":
+                vault.save(selected, selected_key)
+            remember_profile(selected)
+        except ValueError as exc:
+            _info(str(exc))
+            _info("API setup is active for this session.")
+    return selected, selected_key
+
+
+def _forget_api_key(profile, vault):
+    from .api_vault import clear_profile
+
+    if _ask_confirm(f"Forget the saved key for {profile.spec.label}?"):
+        vault.forget(profile)
+        current, _ = _api_settings()
+        if current is not None and current.credential_scope == profile.credential_scope:
+            click.get_current_context().meta.pop(_API_SETTINGS, None)
+        clear_profile(profile)
+        _info("Saved API key removed.")
 
 
 def _check_setup():
+    from .api_vault import last_profile, open_vault
+
     ctx = click.get_current_context()
+    vault = open_vault()
     while True:
         doctor.callback()
         current, key = _api_settings()
+        saved = last_profile() if vault is not None else None
         if current is None:
             choices = [_choice("api", "Use my own API")]
         else:
             choices = [_choice("api", "Change API settings"), _choice("guest", "Use built-in generation")]
+        if saved is not None:
+            choices.insert(0, _choice("saved", f"Use saved API ({saved.spec.label})"))
+            choices.append(_choice("forget", "Forget saved API key"))
         try:
             action = _ask_select("Check setup", [*choices, _choice("back", "Back")], default="back")
             if action == "back":
                 return
             if action == "guest":
                 ctx.meta.pop(_API_SETTINGS, None)
-            elif (selection := _choose_api(current, key)) is not None:
-                ctx.meta[_API_SETTINGS] = selection
+            elif action == "forget":
+                _forget_api_key(saved, vault)
+            else:
+                selection = (
+                    _select_api_key(saved, current, key, vault)
+                    if action == "saved"
+                    else _choose_api(current, key, vault)
+                )
+                if selection is not None:
+                    ctx.meta[_API_SETTINGS] = selection
         except PromptBack:
             return
         except (EOFError, KeyboardInterrupt):

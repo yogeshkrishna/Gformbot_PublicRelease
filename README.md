@@ -79,7 +79,9 @@ Built-in generation uses ChatGPT’s guest service by default. To use your own k
 
 Choose OpenAI, Claude, Gemini, Groq, OpenRouter, xAI, DeepSeek, Mistral, Azure OpenAI, or Amazon Bedrock. For another service, select **Custom Chat Completions** or **Custom Responses**, enter its full OpenAI-compatible HTTPS endpoint, and confirm the destination before entering a key. Azure and Bedrock also ask for a resource endpoint.
 
-Key entry is hidden and the key stays in memory for the current session. **Use built-in generation** switches back. Drafts keep their model, settings, and endpoint. To resume an API draft after restarting, configure a key for the same provider and endpoint first. The usual batch limits, validation, and repair steps still apply. Each API request can count toward your provider’s usage or billing.
+Key entry is hidden. By default, the key is usable for the current session. On Windows, `python -m pip install "gformbot[vault]"` enables **Remember this API key in Windows Credential Manager**. Next time, choose **Use saved API** under **Check setup**. **Forget saved API key** removes the last saved key, and **Use built-in generation** switches back to the default. Other platforms use session-only entry.
+
+Drafts keep their model, settings, and endpoint, so resuming an API draft requires a key for that original provider and endpoint. The usual batch limits, validation, and repair steps apply. Each API request can count toward your provider’s usage or billing.
 
 ## Supported forms
 

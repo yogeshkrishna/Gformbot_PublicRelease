@@ -6,7 +6,7 @@ from io import BytesIO
 import pytest
 from click.testing import CliRunner
 
-from gformbot import api_client, chatgpt_http, cli, previews
+from gformbot import api_client, api_vault, chatgpt_http, cli, previews
 from gformbot.ai_draft import Draft
 from gformbot.api_key import ApiKey
 from gformbot.api_options import ApiOptions
@@ -238,6 +238,71 @@ def test_doctor_starts_with_builtin_generation():
     result = CliRunner().invoke(cli.cli, ["doctor", "--check"])
     assert result.exit_code == 0, result.output
     assert "ChatGPT guest" in result.output and "API key" in result.output and "None" in result.output
+
+
+def test_check_setup_remembers_reuses_and_forgets_key_across_sessions(monkeypatch, tmp_path):
+    class Vault:
+        stored = None
+
+        def load(self, options):
+            assert options == PROFILE
+            return self.stored
+
+        def save(self, options, key):
+            assert options == PROFILE
+            self.stored = key
+
+        def forget(self, options):
+            assert options == PROFILE
+            self.stored = None
+
+    vault = Vault()
+    monkeypatch.setattr(api_vault, "open_vault", lambda: vault)
+    monkeypatch.setattr(api_vault, "index_path", lambda: tmp_path / "index.json")
+    monkeypatch.setattr(cli, "_wizard", cli._check_setup)
+    monkeypatch.setattr(cli, "_ask_confirm", lambda _: True)
+    monkeypatch.setattr(cli, "_read_api_key", lambda _: ApiKey(TOKEN))
+    fields = iter([PROFILE.model, PROFILE.reasoning])
+    monkeypatch.setattr(cli, "_ask_text", lambda *args: next(fields))
+    first = iter(["api", PROFILE.provider, "back"])
+    monkeypatch.setattr(cli, "_ask_select", lambda *args, **kwargs: next(first))
+    runner = CliRunner()
+    added = runner.invoke(cli.cli)
+    assert added.exit_code == 0, added.output
+    assert api_vault.last_profile() == PROFILE and vault.stored is not None
+    assert TOKEN not in added.output and TOKEN not in (tmp_path / "api-profile.json").read_text()
+
+    monkeypatch.setattr(cli, "_read_api_key", lambda _: pytest.fail("The saved key should be reused"))
+    second = iter(["saved", "use", "forget", "back"])
+    monkeypatch.setattr(cli, "_ask_select", lambda *args, **kwargs: next(second))
+    reused = runner.invoke(cli.cli)
+    assert reused.exit_code == 0, reused.output
+    initial_guest, using_api, after_forgetting = reused.output.split("ChatGPT guest")
+    assert (
+        initial_guest and "Set (this session)" in using_api and "Set (this session)" not in after_forgetting
+    )
+    assert "Saved API key removed" in using_api and TOKEN not in reused.output
+    assert api_vault.last_profile() is None and vault.stored is None
+
+
+def test_vault_failure_keeps_new_key_in_session(monkeypatch, capsys):
+    class UnavailableVault:
+        def load(self, options):
+            raise ValueError("Vault unavailable.")
+
+        def save(self, options, key):
+            raise ValueError("Could not save key.")
+
+    monkeypatch.setattr(cli, "_ask_confirm", lambda _: True)
+    key = ApiKey(TOKEN)
+    monkeypatch.setattr(cli, "_read_api_key", lambda _: key)
+    monkeypatch.setattr(
+        api_vault, "remember_profile", lambda _: pytest.fail("Saving settings without a vault key")
+    )
+    assert cli._select_api_key(PROFILE, None, None, UnavailableVault()) == (PROFILE, key)
+    output = capsys.readouterr().out
+    assert "Vault unavailable" in output and "active for this session" in output
+    assert TOKEN not in output
 
 
 def test_hidden_entry_refuses_echo_fallback(monkeypatch):
