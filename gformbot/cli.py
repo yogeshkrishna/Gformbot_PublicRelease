@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import click
 from rich.console import Console
@@ -50,6 +51,7 @@ console = Console(highlight=False, safe_box=True)
 _INQUIRER = interactive_input() and interactive_input(sys.stdout)
 _CONTINUE_BATCHES = "Continue batches"
 _MEDIA_LINKS = "Show media links"
+_API_SETTINGS = "gformbot.api_settings"
 
 
 @dataclass
@@ -674,7 +676,19 @@ def _generate(config, reference=None, instructions="", **options):
     from .chatgpt_http import ChatHTTPError
     from .generation import Generation, ReviewBlockedError
 
-    if options.get("draft") is None:
+    draft = options.get("draft")
+    selected, key = _api_settings()
+    api = selected
+    if draft is not None:
+        from .api_options import ApiOptions
+
+        saved = draft.options
+        api = ApiOptions.from_dict(saved["api"]) if "api" in saved else None
+    if api is not None:
+        options["api_options"] = api
+        if selected is not None and selected.credential_scope == api.credential_scope:
+            options["api_key"] = key
+    if draft is None:
         instructions, observations = _media_instructions(instructions)
         if observations:
             from .generation_quality import Quality
@@ -689,9 +703,15 @@ def _generate(config, reference=None, instructions="", **options):
         "on_wait", lambda seconds: _info(f"ChatGPT is slowing requests. Waiting {seconds:.1f}s.")
     )
     live = console.is_terminal and not console.is_dumb_terminal and interactive_input(console.file)
-    _info(
-        "Generating with ChatGPT over HTTPS. Form context, instructions, and reference examples will be sent as text."
-    )
+    if api is None:
+        _info(
+            "Generating with ChatGPT over HTTPS. Form context, instructions, and reference examples will be sent as text."
+        )
+    else:
+        _info(
+            f"Using {api.spec.label} ({api.model}). Form context, instructions, and guide examples may be sent to "
+            f"{urlsplit(api.url).netloc}. Requests can incur charges."
+        )
     guided = wizard_navigation.get()
     while True:
         attempt = options.copy()
@@ -1582,7 +1602,7 @@ def _more_options():
                 except ValueError as exc:
                     console.print(Text(str(exc), style="yellow"))
             elif task == "doctor":
-                doctor.callback()
+                _check_setup()
             elif task == "activity":
                 try:
                     _activity_menu()
@@ -1946,6 +1966,92 @@ def preview(file):
         raise ValueError(f"Could not open {path}. Set a default application for JSON files.")
 
 
+def _api_settings():
+    ctx = click.get_current_context(silent=True)
+    return ctx.meta.get(_API_SETTINGS, (None, None)) if ctx is not None else (None, None)
+
+
+def _read_api_key(current):
+    from getpass import GetPassWarning, getpass
+    from warnings import catch_warnings, simplefilter
+
+    from .api_key import ApiKey
+
+    if not interactive_input():
+        raise ValueError("Hidden input needs an interactive terminal.")
+    with catch_warnings():
+        simplefilter("error", GetPassWarning)
+        action = "keep the current key" if current is not None else "cancel"
+        try:
+            value = getpass(f"API key (hidden, Enter to {action}): ")
+        except (GetPassWarning, OSError):
+            raise ValueError("Hidden input is unavailable in this terminal.") from None
+    return ApiKey(value) if value else current
+
+
+def _choose_api(current, key):
+    from .api_options import PROVIDERS, ApiOptions
+
+    choice = _ask_select(
+        "API provider",
+        [_choice(identifier, provider.label) for identifier, provider in PROVIDERS.items()]
+        + [_choice("back", "Back")],
+        default=current.provider if current is not None else None,
+    )
+    if choice == "back":
+        return None
+    existing = current if current is not None and current.provider == choice else None
+    steps = []
+    if not PROVIDERS[choice].url:
+        steps.append(lambda _: _ask_text("Full HTTPS API address", existing.endpoint if existing else ""))
+    steps.extend(
+        (
+            lambda _: _ask_text("Model ID or deployment name", existing.model if existing else ""),
+            lambda _: _ask_text("Reasoning level, token budget, or API options JSON (optional)"),
+        )
+    )
+    *endpoint, model, reasoning = prompt_steps(*steps)
+    selected = ApiOptions(choice, model, reasoning=reasoning, endpoint=endpoint[0] if endpoint else "")
+    _info(
+        f"Your key will be sent to {urlsplit(selected.url).netloc} for AI requests. Usage can incur charges."
+    )
+    previous = (
+        key if existing is not None and existing.credential_scope == selected.credential_scope else None
+    )
+    new_key = _read_api_key(previous)
+    if new_key is None:
+        return None
+    new_key.guard(
+        json.dumps((selected.to_dict(), selected.reasoning_value, unquote(selected.url)), ensure_ascii=False)
+    )
+    return selected, new_key
+
+
+def _check_setup():
+    ctx = click.get_current_context()
+    while True:
+        doctor.callback()
+        current, key = _api_settings()
+        if current is None:
+            choices = [_choice("api", "Use my own API")]
+        else:
+            choices = [_choice("api", "Change API settings"), _choice("guest", "Use built-in generation")]
+        try:
+            action = _ask_select("Check setup", [*choices, _choice("back", "Back")], default="back")
+            if action == "back":
+                return
+            if action == "guest":
+                ctx.meta.pop(_API_SETTINGS, None)
+            elif (selection := _choose_api(current, key)) is not None:
+                ctx.meta[_API_SETTINGS] = selection
+        except PromptBack:
+            return
+        except (EOFError, KeyboardInterrupt):
+            _info("API setup cancelled.")
+        except ValueError as exc:
+            _info(str(exc))
+
+
 @cli.command()
 @click.option("--check", is_flag=True, help="Return an error if a required local prerequisite is missing.")
 def doctor(check=False):
@@ -1957,6 +2063,11 @@ def doctor(check=False):
     table.add_column("Result")
     table.add_row("Python", sys.version.split()[0])
     table.add_row("Execution", "Direct HTTP")
+    api, key = _api_settings()
+    table.add_row("AI provider", api.spec.label if api is not None else "ChatGPT guest")
+    table.add_row("API key", "Set (this session)" if key is not None else "None")
+    if api is not None:
+        table.add_row("AI model", Text(api.model))
     missing = []
     for module, label, required in (
         ("urllib3", "HTTP client", True),

@@ -81,6 +81,8 @@ class Generation:
         phase_progress=None,
         status=None,
         on_wait=None,
+        api_options=None,
+        api_key=None,
     ):
         self.config, self.reference, self.instructions = config, reference, instructions
         self.partials, self.draft = partials, draft
@@ -89,6 +91,12 @@ class Generation:
         self.phase_progress = phase_progress or (lambda _: None)
         self.on_wait = on_wait
         self.options = draft.options if draft else {"policy": policy or {}}
+        self._api_options, self._api_key = api_options, api_key
+        if api_options is not None and draft is None:
+            self.options["api"] = api_options.to_dict()
+        if api_key is not None:
+            snapshot = (asdict(config), reference, instructions, partials, self.options, evidence)
+            api_key.guard(json.dumps(snapshot, ensure_ascii=False))
         self.state = deepcopy(draft.state) if draft else None
         self.review = deepcopy((self.state or {}).get("review", {"checked": [], "issues": []}))
         self.setup = deepcopy((self.state or {}).get("setup", {}))
@@ -166,6 +174,8 @@ class Generation:
                 **({"review_related": self.review_related} if self.review_related else {}),
             },
         }
+        if self._api_key is not None:
+            self._api_key.guard(json.dumps(self.state, ensure_ascii=False))
         if self.draft is None:
             self.draft = Draft.create(
                 self.config,
@@ -593,9 +603,16 @@ class Generation:
     def _phase(self, name):
         return self._timing.phase(name) if self._timing is not None else nullcontext()
 
-    def run(self):
-        from .chatgpt_http import Client
+    def _open_client(self, **options):
+        if self._api_options is None:
+            from .chatgpt_http import Client
 
+            return Client(**options)
+        from .api_client import Client
+
+        return Client(self._api_options, self._api_key, timing=options.get("timing"))
+
+    def run(self):
         client_options = {"on_wait": self.on_wait}
         if os.environ.get("GFORMBOT_AI_TIMING") == "1":
             from .generation_timing import GenerationTiming
@@ -604,7 +621,7 @@ class Generation:
             client_options["timing"] = self._timing
         completed = False
         try:
-            with closing(Client(**client_options)) as client:
+            with closing(self._open_client(**client_options)) as client:
                 options = {
                     "reference": self.reference,
                     "instructions": self.instructions,

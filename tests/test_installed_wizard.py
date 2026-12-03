@@ -302,3 +302,25 @@ def test_installed_wizard_ignores_enter_queued_during_submission(tmp_path, sandb
         console.write(DOWN * 2 + ENTER)
         console.expect()
     _assert_rows(tmp_path, [1, 2])
+
+
+def test_installed_wizard_uses_hidden_input_for_optional_api_key(tmp_path, sandbox):
+    env, _ = sandbox
+    key = "synthetic-test-key-" + "x" * 32
+    with terminal(tmp_path, env) as console:
+        console.expect(START)
+        console.answer(DOWN * 2, r"(?m)^> View a form's questions")
+        console.answer(DOWN, r"(?m)^> Back")
+        console.answer(UP, r"(?m)^> OpenAI")
+        console.answer("", "Model ID or deployment name")
+        console.answer("fixture/new-model", "Reasoning level, token budget")
+        console.answer("high", r"API key \(hidden, Enter to cancel\)")
+        console.answer(key, r"Set \(this session\)")
+        console.expect(r"(?m)^> Back")
+        console.answer(UP, "ChatGPT guest")
+        console.expect(r"(?m)^> Back")
+        console.answer("", r"(?m)^> View a form's questions")
+        console.write(DOWN * 3 + ENTER)
+        console.exit()
+    assert key not in console.output
+    assert not (tmp_path / "calls.jsonl").exists()
