@@ -132,6 +132,17 @@ def _finite_number(value: str) -> float:
     return number
 
 
+def _validate_model(provider: str, model: str) -> None:
+    if (
+        not isinstance(model, str)
+        or not _MODEL.fullmatch(model)
+        or {"", ".", ".."}.intersection(model.split("/"))
+    ):
+        raise ValueError("Enter a valid model or deployment ID.")
+    if provider == "gemini" and "/" in model.removeprefix("models/"):
+        raise ValueError("Enter a Gemini model ID, optionally prefixed by models/.")
+
+
 def _reasoning_value(provider: str, reasoning: str) -> int | str | dict[str, object] | None:
     if not reasoning:
         return None
@@ -165,14 +176,7 @@ class ApiOptions:
     def __post_init__(self) -> None:
         if not isinstance(self.provider, str) or self.provider not in PROVIDERS:
             raise ValueError("Select a supported API provider.")
-        if (
-            not isinstance(self.model, str)
-            or not _MODEL.fullmatch(self.model)
-            or {"", ".", ".."}.intersection(self.model.split("/"))
-        ):
-            raise ValueError("Enter a valid model or deployment ID.")
-        if self.provider == "gemini" and "/" in self.model.removeprefix("models/"):
-            raise ValueError("Enter a Gemini model ID, optionally prefixed by models/.")
+        _validate_model(self.provider, self.model)
         if not isinstance(self.reasoning, str) or not isinstance(self.endpoint, str):
             raise ValueError("API reasoning and endpoint settings must be text.")
         object.__setattr__(self, "reasoning", self.reasoning.strip())

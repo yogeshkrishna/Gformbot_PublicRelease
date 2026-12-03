@@ -10,7 +10,7 @@ class ApiKey:
     __slots__ = ("_value",)
 
     def __init__(self, value):
-        value = value.strip()
+        value = value.strip(" ")
         if not _TOKEN.fullmatch(value):
             raise ValueError("Enter a valid API key without spaces or line breaks.")
         self._value = value

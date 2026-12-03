@@ -678,6 +678,8 @@ def _generate(config, reference=None, instructions="", **options):
 
     draft = options.get("draft")
     selected, key = _api_settings()
+    if key is not None:
+        options["key_guard"] = key.guard
     api = selected
     if draft is not None:
         from .api_options import ApiOptions
@@ -708,10 +710,13 @@ def _generate(config, reference=None, instructions="", **options):
             "Generating with ChatGPT over HTTPS. Form context, instructions, and reference examples will be sent as text."
         )
     else:
-        _info(
+        notice = (
             f"Using {api.spec.label} ({api.model}). Form context, instructions, and guide examples may be sent to "
             f"{urlsplit(api.url).netloc}. Requests can incur charges."
         )
+        if key is not None:
+            key.guard(notice)
+        _info(notice)
     guided = wizard_navigation.get()
     while True:
         attempt = options.copy()
@@ -1979,18 +1984,33 @@ def _read_api_key(current):
 
     if not interactive_input():
         raise ValueError("Hidden input needs an interactive terminal.")
+    action = "keep the current key" if current is not None else "cancel"
     with catch_warnings():
         simplefilter("error", GetPassWarning)
-        action = "keep the current key" if current is not None else "cancel"
+        while True:
+            try:
+                value = getpass(f"API key (hidden, Enter to {action}): ")
+            except (GetPassWarning, OSError):
+                raise ValueError("Hidden input is unavailable in this terminal.") from None
+            finally:
+                discard_pending_input()
+            try:
+                return ApiKey(value) if value else current
+            except ValueError as exc:
+                _info(str(exc))
+
+
+def _ask_api_field(message, validate, default=""):
+    while True:
+        value = _ask_text(message, default)
         try:
-            value = getpass(f"API key (hidden, Enter to {action}): ")
-        except (GetPassWarning, OSError):
-            raise ValueError("Hidden input is unavailable in this terminal.") from None
-    return ApiKey(value) if value else current
+            return validate(value) or value
+        except ValueError as exc:
+            _info(str(exc))
 
 
 def _choose_api(current, key):
-    from .api_options import PROVIDERS, ApiOptions
+    from .api_options import PROVIDERS, ApiOptions, _endpoint_url, _reasoning_value, _validate_model
 
     choice = _ask_select(
         "API provider",
@@ -2003,18 +2023,56 @@ def _choose_api(current, key):
     existing = current if current is not None and current.provider == choice else None
     steps = []
     if not PROVIDERS[choice].url:
-        steps.append(lambda _: _ask_text("Full HTTPS API address", existing.endpoint if existing else ""))
+        steps.append(
+            lambda _: _ask_api_field(
+                "Full HTTPS API endpoint",
+                lambda value: _endpoint_url(choice, value),
+                existing.endpoint if existing else "",
+            )
+        )
+
+    def validate_reasoning(value):
+        level = _reasoning_value(choice, value)
+        if not isinstance(level, str):
+            return value
+        level = level.lower()
+        # JSON settings still accept provider-specific values and future effort names.
+        if level not in {
+            "auto",
+            "default",
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+        }:
+            raise ValueError(
+                "Enter a reasoning level such as low, medium, or high, a token budget, or JSON options."
+            )
+        return level
+
     steps.extend(
         (
-            lambda _: _ask_text("Model ID or deployment name", existing.model if existing else ""),
-            lambda _: _ask_text("Reasoning level, token budget, or API options JSON (optional)"),
+            lambda _: _ask_api_field(
+                "Model ID or deployment name",
+                lambda value: _validate_model(choice, value),
+                existing.model if existing else "",
+            ),
+            lambda _: _ask_api_field(
+                "Reasoning level, token budget, or API options JSON (optional)", validate_reasoning
+            ),
         )
     )
     *endpoint, model, reasoning = prompt_steps(*steps)
     selected = ApiOptions(choice, model, reasoning=reasoning, endpoint=endpoint[0] if endpoint else "")
-    _info(
-        f"Your key will be sent to {urlsplit(selected.url).netloc} for AI requests. Usage can incur charges."
-    )
+    destination = urlsplit(selected.url).netloc
+    if choice in {"custom", "custom-responses"} and not _ask_confirm(
+        f"Send API requests and your key to {destination}?"
+    ):
+        return None
+    _info(f"Your key will be sent to {destination} for AI requests. Usage can incur charges.")
     previous = (
         key if existing is not None and existing.credential_scope == selected.credential_scope else None
     )

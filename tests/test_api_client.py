@@ -175,6 +175,65 @@ def test_pasted_key_cannot_enter_a_draft(generation_workspace, stub_pool, tmp_pa
     assert not list(tmp_path.rglob("*.json"))
 
 
+def test_pasted_key_in_legacy_guest_draft_never_reaches_guest_provider(generation_workspace, monkeypatch):
+    config = _form()
+    state = {"profiles": [{"answers": {}, "position": 0, "route": None}]}
+    draft = Draft.create(config, None, TOKEN, None, state)
+    monkeypatch.setattr(
+        chatgpt_http, "Client", lambda **kw: pytest.fail("Opened a guest client for this draft")
+    )
+    with cli.click.Context(cli.cli) as ctx:
+        ctx.meta[cli._API_SETTINGS] = PROFILE, ApiKey(TOKEN)
+        with pytest.raises(ValueError, match="API key appeared"):
+            cli._generate(config, instructions=draft.instructions, draft=draft)
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_custom_api_setup_retries_each_field_and_confirms_destination(monkeypatch, capsys, confirm):
+    endpoint = "https://models.example.test/v1/chat/completions"
+    fields = iter(
+        [
+            ("Full HTTPS", "popp"),
+            ("Full HTTPS", endpoint),
+            ("Model ID", "not a model"),
+            ("Model ID", "new/test-model"),
+            ("Reasoning level", "plplplpp"),
+            ("Reasoning level", "HIGH"),
+        ]
+    )
+    auth = []
+
+    def text(prompt, default):
+        expected, value = next(fields)
+        assert prompt.startswith(expected)
+        return value
+
+    def consent(prompt):
+        assert "models.example.test" in prompt
+        return confirm
+
+    def key(previous):
+        assert previous is None
+        auth.append(True)
+        return ApiKey(TOKEN)
+
+    monkeypatch.setattr(cli, "_ask_select", lambda *a, **kw: "custom")
+    monkeypatch.setattr(cli, "_ask_text", text)
+    monkeypatch.setattr(cli, "_ask_confirm", consent)
+    monkeypatch.setattr(cli, "_read_api_key", key)
+    result = cli._choose_api(None, None)
+    assert bool(auth) is confirm
+    if confirm:
+        assert result[0] == ApiOptions("custom", "new/test-model", "high", endpoint)
+    else:
+        assert result is None
+    output = capsys.readouterr().out
+    assert "Enter a full HTTPS API endpoint" in output
+    assert "Enter a valid model" in output
+    assert "Enter a reasoning level such as" in output
+    assert TOKEN not in output
+
+
 def test_doctor_starts_with_builtin_generation():
     result = CliRunner().invoke(cli.cli, ["doctor", "--check"])
     assert result.exit_code == 0, result.output
@@ -193,3 +252,18 @@ def test_hidden_entry_refuses_echo_fallback(monkeypatch):
     monkeypatch.setattr(getpass, "getpass", unsafe_getpass)
     with pytest.raises(ValueError, match="Hidden input is unavailable"):
         cli._read_api_key(None)
+
+
+def test_invalid_hidden_key_is_retried_without_echo(monkeypatch, capsys):
+    import getpass
+
+    values = iter([TOKEN + "\t", " " + TOKEN + " "])
+    drained = []
+    monkeypatch.setattr(cli, "interactive_input", lambda: True)
+    monkeypatch.setattr(cli, "discard_pending_input", lambda: drained.append(True))
+    monkeypatch.setattr(getpass, "getpass", lambda prompt: next(values))
+    key = cli._read_api_key(None)
+    assert len(drained) == 2
+    assert key.headers("openai")["Authorization"] == "Bearer " + TOKEN
+    output = capsys.readouterr().out
+    assert "Enter a valid API key" in output and TOKEN not in output

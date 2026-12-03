@@ -83,6 +83,7 @@ class Generation:
         on_wait=None,
         api_options=None,
         api_key=None,
+        key_guard=None,
     ):
         self.config, self.reference, self.instructions = config, reference, instructions
         self.partials, self.draft = partials, draft
@@ -92,12 +93,15 @@ class Generation:
         self.on_wait = on_wait
         self.options = draft.options if draft else {"policy": policy or {}}
         self._api_options, self._api_key = api_options, api_key
+        self._key_guard = (
+            key_guard if key_guard is not None else api_key.guard if api_key is not None else None
+        )
         if api_options is not None and draft is None:
             self.options["api"] = api_options.to_dict()
-        if api_key is not None:
-            snapshot = (asdict(config), reference, instructions, partials, self.options, evidence)
-            api_key.guard(json.dumps(snapshot, ensure_ascii=False))
         self.state = deepcopy(draft.state) if draft else None
+        if self._key_guard is not None:
+            snapshot = (asdict(config), reference, instructions, partials, self.options, self.state, evidence)
+            self._key_guard(json.dumps(snapshot, ensure_ascii=False))
         self.review = deepcopy((self.state or {}).get("review", {"checked": [], "issues": []}))
         self.setup = deepcopy((self.state or {}).get("setup", {}))
         self.review_related = self.setup.pop("review_related", {})
@@ -174,8 +178,8 @@ class Generation:
                 **({"review_related": self.review_related} if self.review_related else {}),
             },
         }
-        if self._api_key is not None:
-            self._api_key.guard(json.dumps(self.state, ensure_ascii=False))
+        if self._key_guard is not None:
+            self._key_guard(json.dumps(self.state, ensure_ascii=False))
         if self.draft is None:
             self.draft = Draft.create(
                 self.config,

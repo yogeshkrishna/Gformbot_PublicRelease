@@ -77,7 +77,7 @@ Choose **Start a new form** to see the form introduction and questions before ch
 
 Built-in generation uses ChatGPT’s guest service by default. To use your own key, choose **More options → Check setup → Use my own API**. Pick a provider and enter a text-generation model ID. You can also set a reasoning level, a token budget where supported, or JSON model options. Leave that field blank to use the model’s defaults.
 
-Choose OpenAI, Claude, Gemini, Groq, OpenRouter, xAI, DeepSeek, Mistral, Azure OpenAI, or Amazon Bedrock. For another service, select **Custom Chat Completions** or **Custom Responses** and enter its full OpenAI-compatible HTTPS address. Azure and Bedrock also ask for a resource endpoint.
+Choose OpenAI, Claude, Gemini, Groq, OpenRouter, xAI, DeepSeek, Mistral, Azure OpenAI, or Amazon Bedrock. For another service, select **Custom Chat Completions** or **Custom Responses**, enter its full OpenAI-compatible HTTPS endpoint, and confirm the destination before entering a key. Azure and Bedrock also ask for a resource endpoint.
 
 Key entry is hidden and the key stays in memory for the current session. **Use built-in generation** switches back. Drafts keep their model, settings, and endpoint. To resume an API draft after restarting, configure a key for the same provider and endpoint first. The usual batch limits, validation, and repair steps still apply. Each API request can count toward your provider’s usage or billing.
 
