@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gformbot"
-version = "0.4.5"
+version = "0.4.6"
 description = "Generate, prepare, and submit Google Forms responses with ChatGPT or supplied data."
 readme = "README.md"
 license = "Apache-2.0 AND MIT"
@@ -45,9 +45,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/yogeshkrishna/google_form_test_bot"
-Repository = "https://github.com/yogeshkrishna/google_form_test_bot"
-"Bug Tracker" = "https://github.com/yogeshkrishna/google_form_test_bot/issues"
+Homepage = "https://github.com/yogeshkrishna/Gformbot_PublicRelease"
+Repository = "https://github.com/yogeshkrishna/Gformbot_PublicRelease"
+"Bug Tracker" = "https://github.com/yogeshkrishna/Gformbot_PublicRelease/issues"
 
 [project.scripts]
 gformbot = "gformbot:main"
