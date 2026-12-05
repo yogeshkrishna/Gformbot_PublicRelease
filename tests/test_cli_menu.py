@@ -276,45 +276,86 @@ def test_menu_pointer_uses_plain_ascii(monkeypatch):
     assert cli._ask_select("Choose", [cli._choice("saved", "Continue batches")]) == "saved"
 
 
-@pytest.mark.parametrize("already_typing", [False, True])
-def test_form_link_copied_after_prompt_opens(monkeypatch, already_typing):
+@pytest.mark.parametrize(
+    ("already_copied", "already_typing", "decision", "text_prompt_count"),
+    [
+        (False, False, "\r", 1),
+        (False, False, "n", 2),
+        (False, True, None, 1),
+        (True, False, "\r", 0),
+        (True, False, "n", 1),
+    ],
+    ids=["late-copy-default-yes", "late-copy-decline", "typing", "preloaded-yes", "preloaded-decline"],
+)
+def test_clipboard_form_url_requires_confirmation(
+    monkeypatch, already_copied, already_typing, decision, text_prompt_count
+):
     from asyncio import sleep
 
     from InquirerPy import inquirer
+    from prompt_toolkit import output
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    copied = None
     clipboard_link = "https://forms.gle/clipboard"
     typed_link = "https://forms.gle/typed"
-    text = inquirer.text
+    copied = clipboard_link if already_copied else None
+    text, confirm = inquirer.text, inquirer.confirm
+    run_prompt = cli.run_prompt
+    opened = []
+    offered = []
     monkeypatch.setattr(cli, "_INQUIRER", True)
+    monkeypatch.setattr(cli.console, "no_color", False)
+
+    def check_prompt(prompt, **kwargs):
+        if isinstance(prompt, confirm):
+            fragments = prompt._session.message()
+            assert ("class:input", clipboard_link) in fragments
+            assert ("class:question", " Use the form URL in your clipboard? ") in fragments
+            assert any(style == "class:instruction" and "(Y/n)" in label for style, label in fragments)
+        return run_prompt(prompt, **kwargs)
+
+    monkeypatch.setattr(cli, "run_prompt", check_prompt)
+    monkeypatch.setattr(output, "create_output", DummyOutput)
     monkeypatch.setattr(cli, "_clipboard_url", lambda: copied)
 
     with create_pipe_input() as pipe:
 
-        def open_prompt(**kwargs):
-            prompt = text(**kwargs, input=pipe, output=DummyOutput())
+        def open_text(**kwargs):
+            opened.append(kwargs["message"])
+            assert len(opened) <= text_prompt_count
+            prompt = text(**{**kwargs, "input": pipe, "output": DummyOutput()})
             session = prompt._session
 
-            async def copy_and_enter():
+            async def copy_then_type():
                 nonlocal copied
+                buffer = session.default_buffer
                 if already_typing:
-                    session.default_buffer.insert_text(typed_link)
+                    buffer.insert_text(typed_link)
                 copied = clipboard_link
-                for _ in range(40):
-                    await sleep(0.025)
-                    if session.default_buffer.text == clipboard_link:
-                        break
-                if not session.default_buffer.text:
-                    session.default_buffer.insert_text(typed_link)
+                # The watcher should end the empty prompt before fallback typing.
+                # Keeping the same clipboard on the second prompt tests decline.
+                await sleep(0.8)
+                if not buffer.text:
+                    buffer.insert_text(typed_link)
                 pipe.send_text("\r")
 
-            session.app.pre_run_callables.append(lambda: session.app.create_background_task(copy_and_enter()))
+            session.app.pre_run_callables.append(lambda: session.app.create_background_task(copy_then_type()))
             return prompt
 
-        monkeypatch.setattr(inquirer, "text", open_prompt)
-        assert cli._url_prompt() == (typed_link if already_typing else clipboard_link)
+        def open_confirm(**kwargs):
+            offered.append(kwargs["message"])
+            assert len(offered) == 1 and decision is not None
+            assert kwargs["default"] is True
+            assert clipboard_link in kwargs["message"]
+            pipe.send_text(decision)
+            return confirm(**kwargs, input=pipe, output=DummyOutput())
+
+        monkeypatch.setattr(inquirer, "text", open_text)
+        monkeypatch.setattr(inquirer, "confirm", open_confirm)
+        assert cli._url_prompt() == (clipboard_link if decision == "\r" else typed_link)
+    assert len(opened) == text_prompt_count
+    assert bool(offered) == (decision is not None)
 
 
 @pytest.mark.parametrize(("keys", "expected"), [("\r", 1), ("3\r", 3)])

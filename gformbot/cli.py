@@ -80,6 +80,12 @@ def _ask_text(message, default="", *, completed=False, watch_clipboard=None):
                 style_override=False,
             )
             options["transformer"] = lambda value: value.strip() or default or "(skipped)"
+        if watch_clipboard is not None and os.name == "nt":
+            from prompt_toolkit.output import create_output
+
+            # The Windows console has its own renderer. Supply it explicitly
+            # so TERM=dumb does not replace the application running the watcher.
+            options["output"] = create_output()
         prompt = inquirer.text(message=message, **options)
         if watch_clipboard is not None:
             _watch_clipboard_link(prompt, watch_clipboard)
@@ -91,7 +97,7 @@ def _ask_text(message, default="", *, completed=False, watch_clipboard=None):
     return value or default
 
 
-def _ask_confirm(message, default=False, *, completed=False):
+def _ask_confirm(message, default=False, *, completed=False, highlight_suffix=None):
     if _INQUIRER:
         from InquirerPy import get_style, inquirer
 
@@ -101,12 +107,34 @@ def _ask_confirm(message, default=False, *, completed=False):
                 dict.fromkeys(("answermark", "answered_question", "answer"), "#9299a6"),
                 style_override=False,
             )
-        value = run_prompt(inquirer.confirm(message=message, default=default, **options))
+        prompt = inquirer.confirm(message=message, default=default, **options)
+        if highlight_suffix and not console.no_color:
+            render = prompt._session.message
+
+            def highlight():
+                parts = []
+                for style, text in render():
+                    if style == "class:question" and text.endswith(highlight_suffix):
+                        parts.append((style, text.removesuffix(highlight_suffix)))
+                        parts.append(("class:input", highlight_suffix))
+                    else:
+                        parts.append((style, text))
+                return parts
+
+            prompt._session.message = highlight
+        value = run_prompt(prompt)
         if value is None:
             raise click.Abort()
         return value
+    instruction = f" [{'Y/n' if default else 'y/N'}]: "
     while True:
-        value = input(f"{message} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+        if highlight_suffix:
+            text = Text(message.removesuffix(highlight_suffix))
+            text.append(highlight_suffix, style="green")
+            console.print(text.append(instruction), end="", soft_wrap=True)
+            value = input().strip().lower()
+        else:
+            value = input(message + instruction).strip().lower()
         if not value:
             return default
         if value in {"y", "yes", "n", "no"}:
@@ -212,6 +240,10 @@ def _copy_to_clipboard(value):
     return False
 
 
+class _ClipboardLink(Exception):
+    """Switch an empty URL prompt to clipboard confirmation."""
+
+
 def _watch_clipboard_link(prompt, previous):
     from asyncio import sleep, to_thread
 
@@ -219,17 +251,18 @@ def _watch_clipboard_link(prompt, previous):
     buffer = session.default_buffer
     app = session.app
 
-    async def fill_empty_link():
-        while not buffer.text:
+    async def check_clipboard():
+        while not app.is_done:
             await sleep(0.25)
             if buffer.text:
-                return
+                continue
             link = await to_thread(_clipboard_url)
-            if link and link != previous and not buffer.text:
-                buffer.insert_text(link)
+            if link and link != previous and not buffer.text and not app.is_done:
+                prompt.status["skipped"] = True
+                app.exit(exception=_ClipboardLink(link))
                 return
 
-    app.pre_run_callables.append(lambda: app.create_background_task(fill_empty_link()))
+    app.pre_run_callables.append(lambda: app.create_background_task(check_clipboard()))
 
 
 def _validate_form_url(url):
@@ -246,7 +279,9 @@ def _url_prompt(*, completed=False):
     url = _clipboard_url()
     options = {"completed": True} if completed else {}
     while True:
-        if url and _ask_confirm(f"Use the form URL in your clipboard? {url}", default=True, **options):
+        if url and _ask_confirm(
+            f"Use the form URL in your clipboard? {url}", default=True, highlight_suffix=url, **options
+        ):
             return url
         try:
             while True:
@@ -257,6 +292,8 @@ def _url_prompt(*, completed=False):
                 if valid:
                     return entered
                 console.print(Text(message, style="yellow"))
+        except _ClipboardLink as found:
+            url = found.args[0]
         except PromptBack:
             if not url:
                 raise
