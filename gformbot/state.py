@@ -7,6 +7,7 @@ import json
 import sqlite3
 import uuid
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import previews
@@ -62,6 +63,12 @@ class Journal:
                 "log_path TEXT NOT NULL, title TEXT NOT NULL, "
                 "PRIMARY KEY(batch,response,section,stage,content))"
             )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS wave_activity (batch TEXT NOT NULL, response INTEGER NOT NULL, "
+                "timestamp TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL, answers TEXT NOT NULL, "
+                "log_path TEXT NOT NULL, form_url TEXT NOT NULL, form_title TEXT NOT NULL)"
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS wave_activity_log ON wave_activity(log_path)")
             with connection:
                 yield connection
         finally:
@@ -100,6 +107,28 @@ class Journal:
                     for section, stage, block in observations
                 ),
             )
+
+    @staticmethod
+    def read_wave_activity(log_path, last=20):
+        """Read durable receipts in the same shape as CSV activity rows."""
+        from .config import clean_path
+
+        if type(last) is not int or last < 1:
+            raise ValueError("Choose a positive number of recent results.")
+        journal = Journal("")
+        if not journal.path.exists():
+            return []
+        try:
+            with journal._connect() as connection:
+                cursor = connection.execute(
+                    "SELECT timestamp,CAST(response AS TEXT) AS run,status,message,answers,batch AS batch_id,"
+                    "form_url,form_title FROM wave_activity WHERE log_path=? ORDER BY rowid DESC LIMIT ?",
+                    (str(clean_path(log_path).resolve()), last),
+                )
+                keys = [column[0] for column in cursor.description]
+                return [dict(zip(keys, row, strict=True)) for row in cursor]
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot read saved submission activity: {exc}") from exc
 
     def followups(self, *, log_path=None, last=20):
         from .config import clean_path
@@ -283,6 +312,7 @@ class Session:
                 self.outcomes[index] = "confirmed"
         self.confirmed.update(i for i, state in self.outcomes.items() if state == "confirmed")
         self.ids = [i for i in range(1, len(payload["responses"]) + 1) if i not in self.confirmed]
+        self._wave_pending: dict[int, int] = {}
 
     def uncertain(self):
         return [i for i in self.ids if self.outcomes.get(i) in {"attempted", "reviewing", "uncertain"}]
@@ -310,6 +340,156 @@ class Session:
             check_current=self._check_current,
         )
         self.outcomes[original] = "attempted"
+
+    def before_wave(self, local_indices):
+        """Commit new send intents before dispatch, including while other sends are pending."""
+        indices = list(local_indices)
+        if (
+            not indices
+            or any(type(index) is not int or not 1 <= index <= len(self.ids) for index in indices)
+            or len(set(indices)) != len(indices)
+        ):
+            raise ValueError("Choose distinct existing local response numbers to submit.")
+        if self._wave_pending.keys() & indices:
+            raise UncertainSubmission("A response is already in flight.")
+        claimed = {index: self.ids[index - 1] for index in indices}
+        slots = ",".join("?" for _ in claimed)
+        try:
+            with self.journal._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                bound = connection.execute(
+                    "SELECT content FROM batches WHERE batch=?", (self.identity,)
+                ).fetchone()
+                if bound != (self.signature,):
+                    raise ValueError("The batch was edited. Reopen it before submitting.")
+                protected = connection.execute(
+                    "SELECT response,state FROM responses WHERE batch=? AND state!='prepared' "
+                    f"AND response IN ({slots}) LIMIT 1",
+                    (self.identity, *claimed.values()),
+                ).fetchone()
+                if protected:
+                    original, state = protected
+                    raise UncertainSubmission(
+                        f"Response {original} is already {state}; reconcile it before another attempt."
+                    )
+                self._check_current()
+                connection.executemany(
+                    "INSERT INTO responses(batch,response,state) VALUES(?,?,'attempted') "
+                    "ON CONFLICT(batch,response) DO UPDATE SET state='attempted'",
+                    ((self.identity, original) for original in claimed.values()),
+                )
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot save submission wave; execution stopped: {exc}") from exc
+        self._wave_pending.update(claimed)
+        self.outcomes.update(dict.fromkeys(claimed.values(), "attempted"))
+
+    def settle_wave(self, outcomes, *, activity=(), followups=()):
+        """Commit outcomes, activity and confirmation details in one durable transaction.
+
+        Activity rows: (original, status, message, answers_json, log_path, form_url, title).
+        Follow-up rows: (original, section, stage, block, log_path, title).
+        """
+        from collections.abc import Mapping
+
+        from .config import clean_path
+
+        pending = self._wave_pending
+        if (
+            not isinstance(outcomes, Mapping)
+            or not outcomes
+            or any(
+                type(index) is not int
+                or index not in pending
+                or outcome not in ("confirmed", "prepared", "uncertain")
+                for index, outcome in outcomes.items()
+            )
+        ):
+            raise ValueError("Settle only outstanding responses from the current submission wave.")
+        settled = {pending[index]: outcome for index, outcome in outcomes.items()}
+        statuses = {"confirmed": "OK", "prepared": "ERROR", "uncertain": "UNCERTAIN"}
+        timestamp = datetime.now(timezone.utc).isoformat()
+        saved_activity, saved_followups = [], []
+        log_paths = {}
+
+        def log_target(value):
+            key = str(value)
+            if key not in log_paths:
+                log_paths[key] = str(clean_path(value).resolve())
+            return log_paths[key]
+
+        for original, status, message, answers, log_path, url, title in activity:
+            if (
+                type(original) is not int
+                or original not in settled
+                or status != statuses[settled[original]]
+                or not all(isinstance(value, str) for value in (message, answers, url, title))
+                or not isinstance(json.loads(answers), dict)
+            ):
+                raise ValueError("Submission activity does not match the settled response.")
+            saved_activity.append(
+                (
+                    self.identity,
+                    original,
+                    timestamp,
+                    status,
+                    message,
+                    answers,
+                    log_target(log_path),
+                    url,
+                    title,
+                )
+            )
+        for original, section, stage, block, log_path, title in followups:
+            if (
+                type(original) is not int
+                or original not in settled
+                or type(section) is not int
+                or section < 0
+                or stage not in ("intro", "section", "confirmation")
+                or not isinstance(block, dict)
+                or not isinstance(title, str)
+                or stage == "confirmation"
+                and settled[original] != "confirmed"
+            ):
+                raise ValueError("Form instructions do not match the settled response.")
+            saved_followups.append(
+                (
+                    self.identity,
+                    original,
+                    section,
+                    stage,
+                    json.dumps(block, sort_keys=True, ensure_ascii=False, allow_nan=False),
+                    log_target(log_path),
+                    title,
+                )
+            )
+        try:
+            with self.journal._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                updated = connection.executemany(
+                    "UPDATE responses SET state=? WHERE batch=? AND response=? AND state='attempted'",
+                    ((outcome, self.identity, original) for original, outcome in settled.items()),
+                )
+                if updated.rowcount != len(settled):
+                    raise UncertainSubmission("A response changed after its submission wave was claimed.")
+                connection.executemany("INSERT INTO wave_activity VALUES(?,?,?,?,?,?,?,?,?)", saved_activity)
+                connection.executemany(
+                    "INSERT OR IGNORE INTO followups VALUES(?,?,?,?,?,?,?)", saved_followups
+                )
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot save submission outcomes; execution stopped: {exc}") from exc
+        self.outcomes.update(settled)
+        self.confirmed.update(original for original, outcome in settled.items() if outcome == "confirmed")
+        for index in outcomes:
+            del pending[index]
+
+    def finish_wave(self):
+        """Sync the plan only when all explicitly claimed requests have durable outcomes."""
+        if self._wave_pending:
+            raise UncertainSubmission(
+                "The submission wave has unfinished outcomes; check responses before retrying."
+            )
+        self._save()
 
     def failed(self, local_index: int, uncertain: bool):
         self._set(local_index, "uncertain" if uncertain else "prepared")

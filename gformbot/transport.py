@@ -150,13 +150,14 @@ def _values(question, value):
 class Client:
     """One form snapshot and reusable connection pool per execution batch."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, ssl_context=None, expected_fingerprint=None):
         self.config = config
         require_public_form(config)
-        self.routes = Routing(config)
+        self.routes = getattr(config, "_routing", None) or Routing(config)
+        tls = {"ssl_context": ssl_context} if ssl_context is not None else {"ca_certs": certifi.where()}
         self.pool = urllib3.PoolManager(
             cert_reqs="CERT_REQUIRED",
-            ca_certs=certifi.where(),
+            **tls,
             timeout=urllib3.Timeout(connect=5, read=30),
             retries=False,
             headers={"User-Agent": "gformbot (public form submission)"},
@@ -177,7 +178,7 @@ class Client:
             self.url = clean_url(requested, allow_short=False)
             current = parse_form_html(document, self.url)
             require_public_form(current)
-            if schema_fingerprint(current) != schema_fingerprint(config):
+            if schema_fingerprint(current) != (expected_fingerprint or schema_fingerprint(config)):
                 raise ValueError("The form has changed since inspection. Prepare a new response plan.")
             if getattr(config, "_instructions_known", True) and current.instructions != config.instructions:
                 raise ValueError("The form instructions have changed. Prepare a new response plan.")
@@ -222,6 +223,9 @@ class Client:
 
     def _prepare(self, answer):
         answer = validate_answer(self.config, answer, routing=self.routes)
+        return self._encode(answer)
+
+    def _encode(self, answer):
         pages = list(self.routes.walk(answer))
         fields = [
             ("fvv", "1"),
@@ -257,10 +261,24 @@ class Client:
         return True, "HTTP request validated; nothing sent"
 
     def submit(self, answer, *, before_submit=None, observe=None):
-        pages, body = self._prepare(answer)
-        self._observe(observe, pages)
+        body = self._prepare_submission(answer, observe=observe)
         if before_submit is not None:
             before_submit()
+        message, confirmations = self._submit_prepared(body)
+        if observe is not None:
+            # Observation failures cannot turn an accepted response into a retry.
+            try:
+                observe(0, "confirmation", confirmations)
+            except Exception:
+                pass
+        return True, message
+
+    def _prepare_submission(self, answer, *, observe=None, validated=False):
+        pages, body = self._encode(answer) if validated else self._prepare(answer)
+        self._observe(observe, pages)
+        return body
+
+    def _submit_prepared(self, body):
         try:
             status, headers, document = self._request("POST", self.endpoint, body)
             # A redirect after POST is never followed by another POST. A single
@@ -329,13 +347,7 @@ class Client:
             raise SubmissionUncertainError(
                 "Submission may have reached Google, but acceptance could not be confirmed. Check responses before retrying."
             ) from exc
-        if observe is not None:
-            # Observation failures cannot turn an accepted response into a retry.
-            try:
-                observe(0, "confirmation", page.confirmations)
-            except Exception:
-                pass
-        return True, "submitted; Google confirmation received"
+        return "submitted; Google confirmation received", page.confirmations
 
     def close(self):
         self.pool.clear()

@@ -4,6 +4,8 @@ import json
 import subprocess
 import sys
 import textwrap
+from contextlib import nullcontext
+from threading import Barrier, Event, Lock
 from urllib.parse import parse_qs
 
 import pytest
@@ -360,3 +362,164 @@ def test_supplied_csv_full_cli_runs_without_ai_or_browser_automation(tmp_path):
         [sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True, timeout=30
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize(
+    "case", ["confirmed", "mixed", "interrupted", "changed plan", "closed display", "warmup failed"]
+)
+def test_parallel_cli_uses_verified_receipts_and_preserves_partial_results(case, monkeypatch, tmp_path):
+    from click.testing import CliRunner
+
+    from gformbot import cli, submission_wave
+    from gformbot.state import Journal, Session
+
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    monkeypatch.setattr(cli, "_run_inspect", lambda *args, **kwargs: config)
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "input.csv"
+    data.write_text("Q1\ncafé\nsecond\nthird\n", encoding="utf-8")
+    parallel = Barrier(3, timeout=10)
+    lock = Lock()
+    opened, posted = [], []
+    stop = submission_wave._Stop()
+    partial = case in {"mixed", "interrupted"}
+
+    def request(self, method, url, body=None):
+        if method == "GET":
+            with lock:
+                opened.append(self)
+                if case == "warmup failed" and len(opened) == 2:
+                    raise OSError("offline")
+            return 200, {}, markup
+        value = parse_qs(body.decode())["entry.1"][0]
+        with lock:
+            assert self in opened and len(opened) == 3
+            posted.append(value)
+        parallel.wait()
+        if case == "interrupted" and value == "third":
+            stop.request()
+        if partial and value == "second":
+            return 429, {}, '<p role="alert">Please wait</p>'
+        if partial and value == "third":
+            return 400, {}, ""
+        return 200, {}, CONFIRMED
+
+    def prevent_plan_sync(self):
+        raise OSError("plan moved")
+
+    def closed_progress(self, count):
+        raise OSError("output closed")
+
+    monkeypatch.setattr(transport.Client, "_request", request)
+    monkeypatch.setattr(submission_wave, "_interrupt_flag", lambda: nullcontext(stop))
+    if case == "changed plan":
+        monkeypatch.setattr(Session, "finish_wave", prevent_plan_sync)
+    if case == "closed display":
+        monkeypatch.setattr(submission_wave.SubmissionProgress, "update", closed_progress)
+    result = CliRunner().invoke(cli.cli, ["generate", URL, "--parallel", "--data", str(data), "-n", "3"])
+    receipts = Journal.read_wave_activity(tmp_path / "gformbot-runs.csv")
+    if case == "warmup failed":
+        assert not posted and not receipts
+        assert "No responses were sent" in str(result.exception)
+        return
+    assert len(opened) == 3 and len(set(opened)) == 3
+    assert sorted(posted) == ["café", "second", "third"]
+    assert "Confirming submissions" in result.output
+    assert "Response 1 submitted" not in result.output
+    if partial:
+        assert result.exit_code == 1
+        assert "1/3 submitted" in result.output and "1 rejected" in result.output
+        assert "1 unconfirmed" in result.output and "All 3" not in result.output
+        assert {row["run"]: row["status"] for row in receipts} == {"1": "OK", "2": "UNCERTAIN", "3": "ERROR"}
+    else:
+        assert result.exit_code == 0, repr(result.exception) + result.output
+        assert "All 3 responses submitted and confirmed." in result.output
+        assert all(row["status"] == "OK" for row in receipts)
+    paths = list(tmp_path.glob("gformbot-responses*.json"))
+    if case == "changed plan":
+        assert "Could not update the batch file" in result.output
+    assert len(paths) == (1 if partial or case == "changed plan" else 0)
+    assert len(receipts) == 3
+    blocks = Journal("").followups(log_path=tmp_path / "gformbot-runs.csv")
+    assert sum(block["stage"] == "confirmation" for block in blocks) == (1 if partial else 3)
+    assert data.read_text(encoding="utf-8").splitlines() == ["Q1", "café", "second", "third"]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_parallel_refills_one_slot_and_holds_new_claims_after_uncertainty(monkeypatch, tmp_path, ambiguous):
+    from click.testing import CliRunner
+
+    from gformbot import cli, submission_wave
+    from gformbot.state import Journal, Session, UncertainSubmission
+
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    config.min_delay = config.max_delay = 0
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_run_inspect", lambda *args, **kwargs: config)
+    monkeypatch.setattr(submission_wave, "MAX_IN_FLIGHT", 2)
+    data = tmp_path / "input.csv"
+    data.write_text("Q1\n1\n2\n3\n4\n5\n", encoding="utf-8")
+
+    first_pair = Barrier(2, timeout=8)
+    release_slow = Event()
+    lock = Lock()
+    active, posted = set(), []
+    peak = 0
+
+    def request(self, method, url, body=None):
+        nonlocal peak
+        if method == "GET":
+            return 200, {}, markup
+        index = int(parse_qs(body.decode())["entry.1"][0])
+        with lock:
+            posted.append(index)
+            active.add(index)
+            peak = max(peak, len(active))
+        try:
+            if index <= 2:
+                first_pair.wait()
+            if index == 2:
+                assert release_slow.wait(timeout=8), "The slow slot never saw a refill or a saved failure."
+            if index > 2 and not release_slow.is_set():
+                with lock:
+                    assert 2 in active
+                    release_slow.set()
+            return 200, {}, "<p>Unknown outcome</p>" if ambiguous and index == 1 else CONFIRMED
+        finally:
+            with lock:
+                active.remove(index)
+
+    settle_wave = Session.settle_wave
+
+    def settle(self, outcomes, **kwargs):
+        settle_wave(self, outcomes, **kwargs)
+        if "uncertain" in outcomes.values():
+            release_slow.set()
+
+    monkeypatch.setattr(transport.Client, "_request", request)
+    monkeypatch.setattr(Session, "settle_wave", settle)
+    cli_runner = CliRunner()
+    result = cli_runner.invoke(cli.cli, ["generate", URL, "--parallel", "--data", str(data), "-n", "5"])
+
+    sent = [1, 2] if ambiguous else [1, 2, 3, 4, 5]
+    assert sorted(posted) == sent
+    assert peak == 2 and not active
+    receipts = Journal.read_wave_activity(tmp_path / "gformbot-runs.csv")
+    assert len(receipts) == len(sent)
+
+    if ambiguous:
+        assert result.exit_code == 1
+        assert "1/5 submitted" in result.output
+        assert "1 unconfirmed" in result.output and "3 not sent" in result.output
+        assert "HTTP 200 without an acceptance message" in result.output
+        assert Journal(receipts[0]["batch_id"]).states() == {1: "uncertain", 2: "confirmed"}
+        (saved_batch,) = tmp_path.glob("gformbot-responses*.json")
+        retry = cli_runner.invoke(cli.cli, ["generate", URL, "--parallel", "--data", str(saved_batch)])
+        assert isinstance(retry.exception, UncertainSubmission)
+        assert sorted(posted) == sent
+    else:
+        assert result.exit_code == 0, repr(result.exception) + result.output
+        assert "All 5 responses submitted and confirmed." in result.output
+        assert not list(tmp_path.glob("gformbot-responses*.json"))

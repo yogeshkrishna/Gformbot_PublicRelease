@@ -201,6 +201,15 @@ class Recorder:
 
     def record_many(self, observations, response, base):
         """Store the scoped instructions for one response in observation order."""
+        values = self.collect(observations, base)
+        self.remember(response, values)
+        if values:
+            try:
+                self.journal.record_followups(response, values, self.log_path, self.title)
+            except Exception:
+                self.warning = _RECORD_WARNING
+
+    def collect(self, observations, base):
         values = []
         for section, stage, blocks in observations:
             try:
@@ -211,15 +220,6 @@ class Recorder:
                         continue
                     observed_stage = raw.get("stage", stage)
                     observed_section = 0 if observed_stage in {"intro", "confirmation"} else section
-                    key = (response, observed_section, observed_stage, json.dumps(block, sort_keys=True))
-                    self.records[key] = {
-                        "batch": self.journal.identity,
-                        "response": response,
-                        "section": observed_section,
-                        "stage": observed_stage,
-                        "content": block,
-                        "title": self.title,
-                    }
                     by_stage[observed_section, observed_stage].append(block)
                 values.extend(
                     (observed_section, observed_stage, block)
@@ -228,11 +228,19 @@ class Recorder:
                 )
             except Exception:
                 self.warning = _RECORD_WARNING
-        if values:
-            try:
-                self.journal.record_followups(response, values, self.log_path, self.title)
-            except Exception:
-                self.warning = _RECORD_WARNING
+        return values
+
+    def remember(self, response, values):
+        for section, stage, block in values:
+            key = (response, section, stage, json.dumps(block, sort_keys=True))
+            self.records[key] = {
+                "batch": self.journal.identity,
+                "response": response,
+                "section": section,
+                "stage": stage,
+                "content": block,
+                "title": self.title,
+            }
 
     def show(self, ui):
         display(list(self.records.values()), ui, warning=self.warning, log_path=self.log_path)

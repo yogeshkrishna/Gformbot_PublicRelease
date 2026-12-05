@@ -100,6 +100,18 @@ The form must be open to responses without Google sign-in. Account-verified emai
 Media links appear in the terminal as they’re found. Click **Open image** or **Open video** in a terminal with mouse support. Choose **Show media links** to copy the direct URLs. Continuing to generation or leaving the form cancels discovery.
 
 
+## Parallel submission
+
+To submit a prepared batch faster, choose **More options → Check setup → Submission mode → Parallel (experimental)**. The setting applies until you exit. GFormBot keeps up to 32 requests in flight, and responses can arrive out of order. One-at-a-time submission is the default.
+
+For a scripted run, add `--parallel` to `generate`.
+
+```sh
+gformbot generate "YOUR_RESPONDER_URL" --data answers.csv -n 200 --parallel
+```
+
+GFormBot saves confirmed receipts as they arrive. If an outcome is uncertain, it finishes checking the requests already in flight and keeps the remaining responses for **Continue batches**. Check the form’s responses before retrying an uncertain submission.
+
 ## Resume a batch or find its results
 
 | What you see | What to do |

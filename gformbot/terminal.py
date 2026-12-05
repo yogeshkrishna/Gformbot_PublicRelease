@@ -179,6 +179,83 @@ class GenerationProgress:
         return Group(*lines)
 
 
+class SubmissionProgress:
+    """Show confirmed submissions without printing a line for each response."""
+
+    def __init__(self, console, total, *, already_confirmed=0):
+        self._console = console
+        self._total = total
+        self._confirmed = already_confirmed
+        self._confirming = False
+        self._stopping = False
+        self._lock = Lock()
+        self._last_reported = 0.0
+        self._live = None
+        if console.is_terminal and not console.is_dumb_terminal and interactive_input(console.file):
+            from rich.live import Live
+
+            self._live = Live(
+                self._line(), console=console, transient=True, redirect_stdout=False, redirect_stderr=False
+            )
+
+    def __enter__(self):
+        if self._live is None:
+            self._console.print(self._line())
+        else:
+            self._live.start(refresh=True)
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self._live is not None:
+            try:
+                self._live.stop()
+            except (OSError, ValueError):
+                pass
+
+    def begin(self):
+        with self._lock:
+            if self._confirming:
+                return
+            self._confirming = True
+            if self._live is None:
+                self._last_reported = monotonic()
+                self._console.print(self._line())
+            else:
+                self._live.update(self._line(), refresh=True)
+
+    def update(self, confirmed):
+        with self._lock:
+            if confirmed <= self._confirmed:
+                return
+            self._confirmed = confirmed
+            if not self._confirming:
+                return
+            if self._live is not None:
+                self._live.update(self._line())
+            elif (now := monotonic()) - self._last_reported >= _PROGRESS_HEARTBEAT_SECONDS:
+                self._last_reported = now
+                self._console.print(self._line())
+
+    def stopping(self):
+        with self._lock:
+            if self._stopping:
+                return
+            self._stopping = True
+            if self._live is None:
+                self._console.print(self._line())
+            else:
+                self._live.update(self._line(), refresh=True)
+
+    def _line(self):
+        from rich.text import Text
+
+        count = f"{self._confirmed}/{self._total} confirmed"
+        if self._stopping:
+            return Text(f"Stopping safely · {count} · waiting for active requests", style="yellow")
+        message = f"Confirming submissions: {count}" if self._confirming else "Preparing parallel submissions"
+        return Text(message, style="cyan", no_wrap=True, overflow="crop")
+
+
 def run_prompt(prompt, *, typing=False):
     if wizard_navigation.get():
         armed_at = None

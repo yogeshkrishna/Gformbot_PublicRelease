@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from click.testing import CliRunner
 
 from gformbot import cli, previews
 from gformbot.config import QuestionConfig, RunConfig
@@ -137,6 +138,67 @@ def test_more_options_contains_inspection_setup_and_back(monkeypatch):
         ["View a form's questions", "Check setup", "View recent activity", "Back"],
     )
     assert calls == [("inspect", "FORM_URL"), ("doctor",)]
+
+
+def test_submission_mode_applies_to_wizard_runs_until_exit(batch_files, monkeypatch):
+    from gformbot.artifacts import digest
+    from gformbot.execution import Runner
+    from gformbot.state import Session
+
+    path = batch_files(count=2)
+    choices = iter(
+        [
+            "more",
+            "doctor",
+            "submission",
+            "parallel",
+            "back",
+            "back",
+            "quick",
+            "more",
+            "doctor",
+            "submission",
+            "serial",
+            "back",
+            "back",
+            "quick",
+            "exit",
+        ]
+    )
+    selected = []
+
+    def choose(message, options, **kwargs):
+        choice = next(choices)
+        assert choice in {option.value for option in options}, message
+        return choice
+
+    def submit():
+        config, answers = cli._load_plan(path)
+        cli._submit_wizard_plan(config, answers, path, keep_files=True, automatic=True)
+
+    def run(self, *, compact, **options):
+        assert compact
+        with (
+            pytest.raises(ValueError, match="already running"),
+            Session.open_for_submission(path, digest(path)),
+        ):
+            pass
+        selected.append(options)
+        return True
+
+    monkeypatch.setattr(cli, "_ask_select", choose)
+    monkeypatch.setattr(cli, "_quick_submit", submit)
+    monkeypatch.setattr(Runner, "run", run)
+    runner = CliRunner()
+    result = runner.invoke(cli.cli)
+    assert result.exit_code == 0, result.exception
+    rows = [line for line in result.output.splitlines() if "Submission mode" in line]
+    assert sum("One at a time" in line for line in rows) == 2
+    assert sum("Parallel (experimental)" in line for line in rows) == 2
+    choices = iter(["quick", "exit"])
+    result = runner.invoke(cli.cli)
+    assert result.exit_code == 0, result.exception
+    assert selected == [{"parallel": True}, {}, {}]
 
 
 def test_old_ai_jobs_are_not_listed_by_preview(tmp_path, monkeypatch):

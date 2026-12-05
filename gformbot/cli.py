@@ -54,6 +54,9 @@ _INQUIRER = interactive_input() and interactive_input(sys.stdout)
 _CONTINUE_BATCHES = "Continue batches"
 _MEDIA_LINKS = "Show media links"
 _API_SETTINGS = "gformbot.api_settings"
+_PARALLEL_SUBMISSION = "gformbot.parallel_submission"
+_SERIAL_MODE = "One at a time"
+_PARALLEL_MODE = "Parallel (experimental)"
 
 
 @dataclass
@@ -1202,6 +1205,11 @@ def _runner(config, answers):
     return Runner(config, answers, _run_ui(), getattr(config, "_session", None))
 
 
+def _parallel_enabled():
+    ctx = click.get_current_context(silent=True)
+    return ctx is not None and ctx.meta.get(_PARALLEL_SUBMISSION)
+
+
 def _run_submit(config, *, answers=None, compact=False):
     from .access import require_public_form
 
@@ -1210,7 +1218,10 @@ def _run_submit(config, *, answers=None, compact=False):
         from .generator import prepare_responses
 
         answers = prepare_responses(config)
-    return _runner(config, answers).run(compact=compact)
+    runner = _runner(config, answers)
+    if _parallel_enabled():
+        return runner.run(compact=compact, parallel=True)
+    return runner.run(compact=compact)
 
 
 @dataclass
@@ -1585,6 +1596,33 @@ def _quick_submit():
         _submit_wizard_plan(config, answers, path, automatic=True)
 
 
+def _submission_mode():
+    from .submission_wave import MAX_IN_FLIGHT
+
+    ctx = click.get_current_context()
+    _info(
+        f"This setting applies until you exit. Parallel keeps up to {MAX_IN_FLIGHT} responses in flight. "
+        "Responses can arrive out of order."
+    )
+    try:
+        choice = _ask_select(
+            "Submission mode",
+            [
+                _choice("serial", _SERIAL_MODE),
+                _choice("parallel", _PARALLEL_MODE),
+                _choice("back", "Back"),
+            ],
+            default="parallel" if ctx.meta.get(_PARALLEL_SUBMISSION) else "serial",
+        )
+    except PromptBack:
+        return
+    if choice != "back":
+        ctx.meta[_PARALLEL_SUBMISSION] = choice == "parallel"
+        _info(
+            "Parallel submission selected." if choice == "parallel" else "One-at-a-time submission selected."
+        )
+
+
 def _more_options():
     viewed = None
     try:
@@ -1860,7 +1898,8 @@ def _command_answers(
 @cli.command()
 @click.argument("url")
 @_response_options
-def generate(url, count, message, like, data, date_order=None, quality=None):
+@click.option("--parallel", is_flag=True, help="Submit responses in parallel for this run (experimental).")
+def generate(url, count, message, like, data, date_order=None, quality=None, parallel=False):
     """Generate answers and submit them automatically over HTTP."""
     config, answers, path, owned = _command_answers(
         url,
@@ -1871,9 +1910,13 @@ def generate(url, count, message, like, data, date_order=None, quality=None):
         date_order,
         quality=quality,
     )
+    if parallel:
+        click.get_current_context().meta[_PARALLEL_SUBMISSION] = True
     with _locked_submission(config, answers, path, interactive=False) as remaining:
         finished = _run_submit(config, answers=remaining, compact=True)
         _finish_plan(path, config._plan_digest, keep_files=not owned or finished is False)
+    if parallel and finished is False:
+        raise click.ClickException(f"Some responses need attention. Open {_CONTINUE_BATCHES} from Start.")
 
 
 @cli.command()
@@ -2170,11 +2213,14 @@ def _check_setup():
         if saved is not None:
             choices.insert(0, _choice("saved", f"Use saved API ({saved.spec.label})"))
             choices.append(_choice("forget", "Forget saved API key"))
+        choices.insert(0, _choice("submission", "Submission mode"))
         try:
             action = _ask_select("Check setup", [*choices, _choice("back", "Back")], default="back")
             if action == "back":
                 return
-            if action == "guest":
+            if action == "submission":
+                _submission_mode()
+            elif action == "guest":
                 ctx.meta.pop(_API_SETTINGS, None)
             elif action == "forget":
                 _forget_api_key(saved, vault)
@@ -2205,6 +2251,10 @@ def doctor(check=False):
     table.add_column("Result")
     table.add_row("Python", sys.version.split()[0])
     table.add_row("Execution", "Direct HTTP")
+    ctx = click.get_current_context(silent=True)
+    table.add_row(
+        "Submission mode", _PARALLEL_MODE if ctx and ctx.meta.get(_PARALLEL_SUBMISSION) else _SERIAL_MODE
+    )
     api, key = _api_settings()
     table.add_row("AI provider", api.spec.label if api is not None else "ChatGPT guest")
     table.add_row("API key", "Set (this session)" if key is not None else "None")
@@ -2262,19 +2312,24 @@ def config_cmd(config_path, show, edit):
 
 def _read_activity(log_path, last):
     from .logger import recent_results
+    from .state import Journal
 
     path = clean_path(log_path)
+    csv_present = True
     try:
         rows, skipped = recent_results(path, last)
     except FileNotFoundError:
-        _info("No run log yet.")
-        return []
+        csv_present = False
+        rows, skipped = [], 0
     except csv.Error as exc:
         raise ValueError(f"Could not parse the run log: {exc}") from exc
     if skipped:
         _info(f"Skipped {skipped} incomplete log row(s).")
+    wave_rows = Journal.read_wave_activity(path, last)
+    if wave_rows:
+        rows = sorted([*wave_rows, *rows], key=lambda row: row["timestamp"], reverse=True)[:last]
     if not rows:
-        _info("The run log is empty.")
+        _info("The run log is empty." if csv_present else "No run log yet.")
     return rows
 
 
