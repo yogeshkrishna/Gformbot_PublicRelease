@@ -7,7 +7,12 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
-_REQUIRED = {"gformbot/chatgpt_http.py", "gformbot/editor.html", "gformbot/transport.py"}
+_REQUIRED = {
+    "gformbot/chatgpt_http.py",
+    "gformbot/editor.html",
+    "gformbot/submission_wave.py",
+    "gformbot/transport.py",
+}
 _RETIRED = {
     "gformbot/browser.py",
     "gformbot/chatgpt.py",

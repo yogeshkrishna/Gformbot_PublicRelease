@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -39,7 +41,7 @@ from .config import (
 from .terminal import (
     GenerationProgress,
     PromptBack,
-    accent_choice,
+    accent_choices,
     discard_pending_input,
     interactive_input,
     prompt_steps,
@@ -52,6 +54,10 @@ _INQUIRER = interactive_input() and interactive_input(sys.stdout)
 _CONTINUE_BATCHES = "Continue batches"
 _MEDIA_LINKS = "Show media links"
 _API_SETTINGS = "gformbot.api_settings"
+_PARALLEL_SUBMISSION = "gformbot.parallel_submission"
+_SERIAL_MODE = "One at a time"
+_PARALLEL_MODE = "Parallel (experimental)"
+_START_ACCENTS = {"quick": "#d3a6ff", "new": "#6bd8a2"}
 
 
 @dataclass
@@ -75,6 +81,12 @@ def _ask_text(message, default="", *, completed=False, watch_clipboard=None):
                 style_override=False,
             )
             options["transformer"] = lambda value: value.strip() or default or "(skipped)"
+        if watch_clipboard is not None and os.name == "nt":
+            from prompt_toolkit.output import create_output
+
+            # The Windows console has its own renderer. Supply it explicitly
+            # so TERM=dumb does not replace the application running the watcher.
+            options["output"] = create_output()
         prompt = inquirer.text(message=message, **options)
         if watch_clipboard is not None:
             _watch_clipboard_link(prompt, watch_clipboard)
@@ -86,7 +98,7 @@ def _ask_text(message, default="", *, completed=False, watch_clipboard=None):
     return value or default
 
 
-def _ask_confirm(message, default=False, *, completed=False):
+def _ask_confirm(message, default=False, *, completed=False, highlight_suffix=None):
     if _INQUIRER:
         from InquirerPy import get_style, inquirer
 
@@ -96,12 +108,34 @@ def _ask_confirm(message, default=False, *, completed=False):
                 dict.fromkeys(("answermark", "answered_question", "answer"), "#9299a6"),
                 style_override=False,
             )
-        value = run_prompt(inquirer.confirm(message=message, default=default, **options))
+        prompt = inquirer.confirm(message=message, default=default, **options)
+        if highlight_suffix and not console.no_color:
+            render = prompt._session.message
+
+            def highlight():
+                parts = []
+                for style, text in render():
+                    if style == "class:question" and text.endswith(highlight_suffix):
+                        parts.append((style, text.removesuffix(highlight_suffix)))
+                        parts.append(("class:input", highlight_suffix))
+                    else:
+                        parts.append((style, text))
+                return parts
+
+            prompt._session.message = highlight
+        value = run_prompt(prompt)
         if value is None:
             raise click.Abort()
         return value
+    instruction = f" [{'Y/n' if default else 'y/N'}]: "
     while True:
-        value = input(f"{message} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+        if highlight_suffix:
+            text = Text(message.removesuffix(highlight_suffix))
+            text.append(highlight_suffix, style="green")
+            console.print(text.append(instruction), end="", soft_wrap=True)
+            value = input().strip().lower()
+        else:
+            value = input(message + instruction).strip().lower()
         if not value:
             return default
         if value in {"y", "yes", "n", "no"}:
@@ -120,7 +154,7 @@ def _ask_select(message, choices, default=None, *, media=None):
             pointer=">",
         )
         if message == "Start" and not console.no_color:
-            accent_choice(prompt, "quick")
+            accent_choices(prompt, _START_ACCENTS)
         if media is not None and media.media and console.is_terminal and not console.legacy_windows:
             _attach_media(prompt.application, media)
         value = run_prompt(prompt)
@@ -129,7 +163,8 @@ def _ask_select(message, choices, default=None, *, media=None):
         return value
     console.print(Text(message))
     for index, choice in enumerate(choices, 1):
-        style = "bold magenta" if message == "Start" and choice.value == "quick" else ""
+        color = _START_ACCENTS.get(choice.value) if message == "Start" else None
+        style = f"bold {color}" if color else ""
         console.print(
             Text(f"  {index}. {choice.name}" + (" (default)" if choice.value == default else ""), style=style)
         )
@@ -207,6 +242,10 @@ def _copy_to_clipboard(value):
     return False
 
 
+class _ClipboardLink(Exception):
+    """Switch an empty URL prompt to clipboard confirmation."""
+
+
 def _watch_clipboard_link(prompt, previous):
     from asyncio import sleep, to_thread
 
@@ -214,17 +253,18 @@ def _watch_clipboard_link(prompt, previous):
     buffer = session.default_buffer
     app = session.app
 
-    async def fill_empty_link():
-        while not buffer.text:
+    async def check_clipboard():
+        while not app.is_done:
             await sleep(0.25)
             if buffer.text:
-                return
+                continue
             link = await to_thread(_clipboard_url)
-            if link and link != previous and not buffer.text:
-                buffer.insert_text(link)
+            if link and link != previous and not buffer.text and not app.is_done:
+                prompt.status["skipped"] = True
+                app.exit(exception=_ClipboardLink(link))
                 return
 
-    app.pre_run_callables.append(lambda: app.create_background_task(fill_empty_link()))
+    app.pre_run_callables.append(lambda: app.create_background_task(check_clipboard()))
 
 
 def _validate_form_url(url):
@@ -241,7 +281,9 @@ def _url_prompt(*, completed=False):
     url = _clipboard_url()
     options = {"completed": True} if completed else {}
     while True:
-        if url and _ask_confirm(f"Use the form URL in your clipboard? {url}", default=True, **options):
+        if url and _ask_confirm(
+            f"Use the form URL in your clipboard? {url}", default=True, highlight_suffix=url, **options
+        ):
             return url
         try:
             while True:
@@ -252,6 +294,8 @@ def _url_prompt(*, completed=False):
                 if valid:
                     return entered
                 console.print(Text(message, style="yellow"))
+        except _ClipboardLink as found:
+            url = found.args[0]
         except PromptBack:
             if not url:
                 raise
@@ -823,7 +867,9 @@ def _finish_generation_draft(config):
     config._generation_draft = None
 
 
-def _save_plan(config, answers, path=None, source="prepared", *, cleanup_on_success=True, artifacts=None):
+def _save_plan(
+    config, answers, path=None, source="prepared", *, cleanup_on_success=True, artifacts=None, warmup=None
+):
     from .generator import validate_answer
     from .inspector import schema_fingerprint
     from .routing import Routing
@@ -831,13 +877,22 @@ def _save_plan(config, answers, path=None, source="prepared", *, cleanup_on_succ
     if len(answers) != config.count:
         raise ValueError("Prepared response count does not match the requested count.")
     routes = Routing(config)
-    answers = [validate_answer(config, answer, routing=routes) for answer in answers]
+    if warmup is None:
+        answers = [validate_answer(config, answer, routing=routes) for answer in answers]
+    else:
+        from itertools import islice
+
+        ready_at = (9 * len(answers) + 9) // 10
+        checked = (validate_answer(config, answer, routing=routes) for answer in answers)
+        answers = list(islice(checked, ready_at))
+        warmup()
+        answers.extend(checked)
     target = clean_path(path) if path else _available_path("gformbot-responses.json")
     if target.exists():
         raise ValueError(f"Output already exists: {target}. Choose a different filename.")
     if config.pool_file and target.resolve() == clean_path(config.pool_file).resolve():
         raise ValueError("A plan cannot overwrite the source CSV.")
-    from .artifacts import describe
+    from .artifacts import describe, digest
 
     draft = getattr(config, "_generation_draft", None)
     payload = {
@@ -872,6 +927,7 @@ def _save_plan(config, answers, path=None, source="prepared", *, cleanup_on_succ
                 target = _available_path("gformbot-responses.json")
                 continue
             atomic_json(target, payload)
+            config._plan_digest = digest(target)
             break
     from .previews import remember
 
@@ -940,10 +996,12 @@ def _load_plan(path):
     from .routing import Routing
 
     try:
-        payload = json.loads(clean_path(path).read_text(encoding="utf-8-sig"))
+        snapshot = clean_path(path).read_bytes()
+        payload = json.loads(snapshot.decode("utf-8-sig"))
         if payload.get("schema_version") not in (1, 2) or payload.get("kind") != "gformbot-run":
             raise ValueError("Unknown response plan format.")
         config = config_from_dict(payload["config"])
+        config._plan_digest = hashlib.sha256(snapshot).hexdigest()
         config._instructions_known = "instructions" in payload["config"]
         if schema_fingerprint(config) != payload["form_fingerprint"]:
             raise ValueError("The plan's form schema was changed; prepare a fresh plan.")
@@ -980,12 +1038,12 @@ def _load_plan(path):
     return config, answers
 
 
-def _track_plan(config, answers, path, expected_digest, *, interactive=None):
+def _track_plan(config, answers, path, expected_digest, *, interactive=None, session=None):
     from .state import Session, UncertainSubmission
 
-    path = clean_path(path)
-    payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    session = Session(path, payload, expected_digest)
+    if session is None:
+        path = clean_path(path)
+        session = Session(path, json.loads(path.read_text(encoding="utf-8-sig")), expected_digest)
     for index in session.uncertain():
         if interactive is False or not interactive_input():
             raise UncertainSubmission(
@@ -1008,7 +1066,7 @@ def _track_plan(config, answers, path, expected_digest, *, interactive=None):
         raise ValueError(
             "Every response in this batch was already confirmed submitted. Return to Start or create a new batch."
         )
-    warnings = _quality_warnings(payload, set(session.ids))
+    warnings = _quality_warnings(session.payload, set(session.ids))
     if warnings:
         if interactive is False:
             raise ValueError(
@@ -1031,6 +1089,17 @@ def _track_plan(config, answers, path, expected_digest, *, interactive=None):
     if session.confirmed:
         _info(f"Skipping {len(session.confirmed)} confirmed response(s); {config.count} remain.")
     return [answers[i - 1] for i in session.ids]
+
+
+@contextmanager
+def _locked_submission(config, answers, path, *, interactive=None):
+    from .artifacts import digest
+    from .state import Session
+
+    path = clean_path(path)
+    expected = getattr(config, "_plan_digest", None) or digest(path)
+    with Session.open_for_submission(path, expected) as session:
+        yield _track_plan(config, answers, path, expected, interactive=interactive, session=session)
 
 
 def _show_answer(answer, config, index=1, *, sample=False):
@@ -1114,67 +1183,77 @@ def _edit_batch(config, answers, path):
     return current, rows, path
 
 
-def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=False):
-    from .artifacts import digest
-
+def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=False, preview=None):
     try:
-        remaining = _track_plan(config, answers, path, digest(path), interactive=False if automatic else None)
-    except (OSError, ValueError) as exc:
-        _info(f"Could not submit this batch: {exc}")
-        _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
-        return
-    if not remaining:
-        from .execution import submission_counts
+        with _locked_submission(config, answers, path, interactive=False if automatic else None) as remaining:
+            if remaining:
+                save_config(config, DEFAULT_CONFIG_NAME)
+                options = {"preview": preview} if preview is not None else {}
+                finished = _run_submit(config, answers=remaining, compact=automatic, **options)
+            else:
+                from .execution import submission_counts
 
-        counts = submission_counts(config, len(config._submitted_indices), len(answers))
-        _info(f"Finished: {counts}.")
-        _finish_plan(path, config._plan_digest, keep_files=keep_files)
-        return
-    try:
-        save_config(config, DEFAULT_CONFIG_NAME)
-        finished = _run_submit(config, answers=remaining, compact=automatic)
+                counts = submission_counts(config, len(config._submitted_indices), len(answers))
+                _info(f"Finished: {counts}.")
+                finished = True
+            _finish_plan(path, config._plan_digest, keep_files=keep_files or finished is False)
     except (OSError, ValueError) as exc:
         _info(f"Could not finish submission: {exc}")
         _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
-        return
-    _finish_plan(path, config._plan_digest, keep_files=keep_files or finished is False)
+
+
+def _start_submission_warmup(config, count, connections, *, quick=False):
+    from .submission_wave import SubmissionWarmup
+
+    preview = SubmissionWarmup(config, count, quick=quick)
+    connections.callback(preview.close)
+    return preview
 
 
 def _manage_batch(config, answers, path, *, keep_files=False):
     _pending_preview(config, answers)
-    while True:
-        done = set(getattr(config, "_submitted_indices", []))
-        action = _next_action(len(answers) - len(done))
-        if action == "back":
-            _info(f"Answers kept: {clean_path(path).resolve()}")
-            _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
-            return
-        if action == "export":
-            from .generator import write_csv
-
-            target = _available_path("gformbot-export.csv")
+    with ExitStack() as connections:
+        preview = None
+        while True:
             done = set(getattr(config, "_submitted_indices", []))
-            try:
-                write_csv(config, [row for i, row in enumerate(answers, 1) if i not in done], target)
-            except (OSError, ValueError) as exc:
-                _info(f"Could not export responses: {exc}")
+            remaining = len(answers) - len(done)
+            if preview is None and remaining > 1 and _parallel_enabled():
+                preview = _start_submission_warmup(config, remaining, connections)
+            action = _next_action(remaining)
+            if action == "back":
+                _info(f"Answers kept: {clean_path(path).resolve()}")
+                _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
+                return
+            if action == "export":
+                from .generator import write_csv
+
+                target = _available_path("gformbot-export.csv")
+                done = set(getattr(config, "_submitted_indices", []))
+                try:
+                    write_csv(config, [row for i, row in enumerate(answers, 1) if i not in done], target)
+                except (OSError, ValueError) as exc:
+                    _info(f"Could not export responses: {exc}")
+                    continue
+                _info(f"Export saved: {target.resolve()}")
                 continue
-            _info(f"Export saved: {target.resolve()}")
-            continue
-        if action == "edit":
-            try:
-                config, answers, path = _edit_batch(config, answers, path)
-            except (OSError, ValueError) as exc:
-                _info(f"Could not review responses: {exc}")
+            if action == "edit":
+                connections.close()
+                preview = None
+                try:
+                    config, answers, path = _edit_batch(config, answers, path)
+                except (OSError, ValueError) as exc:
+                    _info(f"Could not review responses: {exc}")
+                    continue
+                _pending_preview(config, answers)
                 continue
-            _pending_preview(config, answers)
-            continue
-        try:
-            _submit_wizard_plan(config, answers, path, keep_files=keep_files)
-        except PromptBack:
-            config, answers = _load_plan(path)
-            continue
-        return
+            try:
+                _submit_wizard_plan(config, answers, path, keep_files=keep_files, preview=preview)
+            except PromptBack:
+                connections.close()
+                preview = None
+                config, answers = _load_plan(path)
+                continue
+            return
 
 
 @dataclass(frozen=True)
@@ -1194,7 +1273,12 @@ def _runner(config, answers):
     return Runner(config, answers, _run_ui(), getattr(config, "_session", None))
 
 
-def _run_submit(config, *, answers=None, compact=False):
+def _parallel_enabled():
+    ctx = click.get_current_context(silent=True)
+    return ctx is not None and ctx.meta.get(_PARALLEL_SUBMISSION)
+
+
+def _run_submit(config, *, answers=None, compact=False, preview=None):
     from .access import require_public_form
 
     require_public_form(config)
@@ -1202,7 +1286,10 @@ def _run_submit(config, *, answers=None, compact=False):
         from .generator import prepare_responses
 
         answers = prepare_responses(config)
-    return _runner(config, answers).run(compact=compact)
+    runner = _runner(config, answers)
+    if _parallel_enabled():
+        return runner.run(compact=compact, parallel=True, preview=preview)
+    return runner.run(compact=compact)
 
 
 @dataclass
@@ -1290,8 +1377,9 @@ def _select_saved_preview():
             _info(str(exc))
 
 
-def _prepare_ai_answers(config, reference, instructions, *, save_csv=False):
-    answers = _generate(config, reference, instructions)
+def _prepare_ai_answers(config, reference, instructions, *, save_csv=False, review_progress=None):
+    options = {"review_progress": review_progress} if review_progress is not None else {}
+    answers = _generate(config, reference, instructions, **options)
     if save_csv:
         from .generator import write_csv
 
@@ -1561,20 +1649,68 @@ def _quick_submit():
         lambda _: _ask_text("Extra instructions (optional)", completed=True),
         lambda _: _quick_reference(),
     )
+    with ExitStack() as connections:
+        preview = None
+        parallel = count > 1 and _parallel_enabled()
+
+        def warmup():
+            nonlocal preview
+            if preview is None:
+                preview = _start_submission_warmup(config, count, connections, quick=True)
+
+        def review_progress(checked, total):
+            if checked < total and checked * 10 >= total * 9:
+                warmup()
+
+        try:
+            with console.status("Reading form..."):
+                config = _run_inspect(url, display=False)
+            _info(f"Form: {config.form_title or 'Untitled form'}")
+            config.count = count
+            reference = _import_profiles(config, like, preview=False) if like else None
+            options = {"review_progress": review_progress} if parallel else {}
+            answers = _prepare_ai_answers(config, reference, message, **options)
+            if getattr(config, "_quality_warnings", None):
+                connections.close()
+                preview = None
+                options = {}
+            else:
+                options = {"warmup": warmup} if parallel and preview is None else {}
+            path = _save_plan(config, answers, source="reference" if like else "fresh", **options)
+        except FileSelectionCancelled:
+            _info("No guide imported. Start Quick submit again to choose a different CSV or skip it.")
+        except (OSError, ValueError) as exc:
+            console.print(Text(f"Quick submit could not finish: {exc}", style="yellow"))
+        else:
+            options = {"preview": preview} if preview is not None else {}
+            _submit_wizard_plan(config, answers, path, automatic=True, **options)
+
+
+def _submission_mode():
+    from .submission_wave import MAX_IN_FLIGHT
+
+    ctx = click.get_current_context()
+    _info(
+        f"This setting applies until you exit. Parallel keeps up to {MAX_IN_FLIGHT} responses in flight. "
+        "Responses can arrive out of order."
+    )
     try:
-        with console.status("Reading form..."):
-            config = _run_inspect(url, display=False)
-        _info(f"Form: {config.form_title or 'Untitled form'}")
-        config.count = count
-        reference = _import_profiles(config, like, preview=False) if like else None
-        answers = _prepare_ai_answers(config, reference, message)
-        path = _save_plan(config, answers, source="reference" if like else "fresh")
-    except FileSelectionCancelled:
-        _info("No guide imported. Start Quick submit again to choose a different CSV or skip it.")
-    except (OSError, ValueError) as exc:
-        console.print(Text(f"Quick submit could not finish: {exc}", style="yellow"))
-    else:
-        _submit_wizard_plan(config, answers, path, automatic=True)
+        choice = _ask_select(
+            "Submission mode",
+            [
+                _choice("serial", _SERIAL_MODE),
+                _choice("parallel", _PARALLEL_MODE),
+                _choice("back", "Back"),
+            ],
+            default="parallel" if ctx.meta.get(_PARALLEL_SUBMISSION) else "serial",
+        )
+    except PromptBack:
+        return
+    if choice != "back":
+        ctx.meta[_PARALLEL_SUBMISSION] = choice == "parallel"
+        _info(
+            "Parallel submission selected." if choice == "parallel" else "One-at-a-time submission selected."
+        )
 
 
 def _more_options():
@@ -1852,10 +1988,9 @@ def _command_answers(
 @cli.command()
 @click.argument("url")
 @_response_options
-def generate(url, count, message, like, data, date_order=None, quality=None):
+@click.option("--parallel", is_flag=True, help="Submit responses in parallel for this run (experimental).")
+def generate(url, count, message, like, data, date_order=None, quality=None, parallel=False):
     """Generate answers and submit them automatically over HTTP."""
-    from .artifacts import digest
-
     config, answers, path, owned = _command_answers(
         url,
         count,
@@ -1865,9 +2000,13 @@ def generate(url, count, message, like, data, date_order=None, quality=None):
         date_order,
         quality=quality,
     )
-    remaining = _track_plan(config, answers, path, digest(path), interactive=False)
-    finished = _run_submit(config, answers=remaining, compact=True)
-    _finish_plan(path, config._plan_digest, keep_files=not owned or finished is False)
+    if parallel:
+        click.get_current_context().meta[_PARALLEL_SUBMISSION] = True
+    with _locked_submission(config, answers, path, interactive=False) as remaining:
+        finished = _run_submit(config, answers=remaining, compact=True)
+        _finish_plan(path, config._plan_digest, keep_files=not owned or finished is False)
+    if parallel and finished is False:
+        raise click.ClickException(f"Some responses need attention. Open {_CONTINUE_BATCHES} from Start.")
 
 
 @cli.command()
@@ -2164,11 +2303,14 @@ def _check_setup():
         if saved is not None:
             choices.insert(0, _choice("saved", f"Use saved API ({saved.spec.label})"))
             choices.append(_choice("forget", "Forget saved API key"))
+        choices.insert(0, _choice("submission", "Submission mode"))
         try:
             action = _ask_select("Check setup", [*choices, _choice("back", "Back")], default="back")
             if action == "back":
                 return
-            if action == "guest":
+            if action == "submission":
+                _submission_mode()
+            elif action == "guest":
                 ctx.meta.pop(_API_SETTINGS, None)
             elif action == "forget":
                 _forget_api_key(saved, vault)
@@ -2199,6 +2341,10 @@ def doctor(check=False):
     table.add_column("Result")
     table.add_row("Python", sys.version.split()[0])
     table.add_row("Execution", "Direct HTTP")
+    ctx = click.get_current_context(silent=True)
+    table.add_row(
+        "Submission mode", _PARALLEL_MODE if ctx and ctx.meta.get(_PARALLEL_SUBMISSION) else _SERIAL_MODE
+    )
     api, key = _api_settings()
     table.add_row("AI provider", api.spec.label if api is not None else "ChatGPT guest")
     table.add_row("API key", "Set (this session)" if key is not None else "None")
@@ -2256,19 +2402,24 @@ def config_cmd(config_path, show, edit):
 
 def _read_activity(log_path, last):
     from .logger import recent_results
+    from .state import Journal
 
     path = clean_path(log_path)
+    csv_present = True
     try:
         rows, skipped = recent_results(path, last)
     except FileNotFoundError:
-        _info("No run log yet.")
-        return []
+        csv_present = False
+        rows, skipped = [], 0
     except csv.Error as exc:
         raise ValueError(f"Could not parse the run log: {exc}") from exc
     if skipped:
         _info(f"Skipped {skipped} incomplete log row(s).")
+    wave_rows = Journal.read_wave_activity(path, last)
+    if wave_rows:
+        rows = sorted([*wave_rows, *rows], key=lambda row: row["timestamp"], reverse=True)[:last]
     if not rows:
-        _info("The run log is empty.")
+        _info("The run log is empty." if csv_present else "No run log yet.")
     return rows
 
 

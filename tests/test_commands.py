@@ -640,3 +640,66 @@ def test_json_input_with_changed_instructions_stops_before_execution(commands, t
     result = invoke("generate", commands.config.url, "--data", str(path))
     assert result.exit_code != 0 and "instructions have changed" in str(result.exception)
     assert not commands.filled and not commands.generated
+
+
+@pytest.mark.parametrize("review", ["local", "linked", "invalid", "interrupted"])
+def test_parallel_quick_warms_once_near_the_end_of_validation(commands, monkeypatch, review):
+    from gformbot import submission_wave
+
+    events = []
+    validated = []
+    original_validate = generator.validate_answer
+
+    def generate(config, *args, review_progress=None, **kwargs):
+        if review in {"linked", "interrupted"}:
+            assert review_progress is not None
+            review_progress(8, 10)
+            assert not events
+            review_progress(9, 10)
+            assert events == [("warm", 0)]
+            if review == "interrupted":
+                raise KeyboardInterrupt
+            review_progress(10, 10)
+        return [
+            {1: "A", 2: "" if review == "invalid" and index == 9 else f"Answer {index}"}
+            for index in range(10)
+        ]
+
+    def validate(*args, **kwargs):
+        answer = original_validate(*args, **kwargs)
+        validated.append(answer)
+        return answer
+
+    class Warmup:
+        def __init__(self, config, count, *, quick):
+            assert quick and count == config.count == 10
+            events.append(("warm", len(validated)))
+
+        def close(self):
+            events.append(("close", len(validated)))
+
+    def submit(config, answers, path, *, automatic, preview):
+        assert automatic and isinstance(preview, Warmup) and path.is_file()
+        assert answers == validated and len(answers) == 10
+        events.append(("submit", len(validated)))
+
+    monkeypatch.setattr(cli, "_generate", generate)
+    monkeypatch.setattr(cli, "_submit_wizard_plan", submit)
+    monkeypatch.setattr(generator, "validate_answer", validate)
+    monkeypatch.setattr(submission_wave, "SubmissionWarmup", Warmup)
+
+    with cli.click.Context(cli.cli) as ctx:
+        ctx.meta[cli._PARALLEL_SUBMISSION] = True
+        if review == "interrupted":
+            with pytest.raises(KeyboardInterrupt):
+                run_quick(commands, monkeypatch, 10)
+            assert events == [("warm", 0), ("close", 0)]
+            assert not list(Path.cwd().glob("gformbot-responses*.json"))
+            return
+        run_quick(commands, monkeypatch, 10)
+
+    if review == "invalid":
+        assert events == [("warm", 9), ("close", 9)]
+        assert not list(Path.cwd().glob("gformbot-responses*.json"))
+    else:
+        assert events == [("warm", 0 if review == "linked" else 9), ("submit", 10), ("close", 10)]

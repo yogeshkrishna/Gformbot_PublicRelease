@@ -222,6 +222,29 @@ def test_installed_wizard_submits_valid_answers(tmp_path, sandbox, quick, with_g
         assert generation["guide"] is None
 
 
+def test_installed_wizard_parallel_mode_shows_batch_progress(tmp_path, sandbox):
+    env, _ = sandbox
+    with terminal(tmp_path, env) as console:
+        console.expect(START)
+        console.answer(DOWN * 2, r"(?m)^> View a form's questions")
+        console.answer(DOWN, r"Submission mode[^\r\n]*One at a time")
+        console.expect(r"(?m)^> Back")
+        console.answer(UP * 2, r"(?m)^> One at a time")
+        console.answer(DOWN, "Parallel submission selected")
+        console.expect(r"Submission mode[^\r\n]*Parallel \(experimental\)")
+        console.expect(r"(?m)^> Back")
+        console.answer("", r"(?m)^> View a form's questions")
+        console.write(DOWN * 3 + ENTER)
+        _quick(console, count="3")
+        console.expect("Confirming submissions")
+        console.expect("All 3 responses submitted and confirmed.")
+        console.exit()
+    assert "Response 1 submitted" not in ANSI.sub("", console.output)
+    assert sorted(post["answer"] for post in _trace(tmp_path, "submit")) == [
+        f"Fixture answer {i} records a distinct handoff." for i in range(1, 4)
+    ]
+
+
 def test_installed_wizard_rejects_unrelated_csv_before_preparation(tmp_path, sandbox):
     env, _ = sandbox
     data = tmp_path / "unrelated.csv"

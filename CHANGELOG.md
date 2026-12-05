@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.6
+
+- Choose **Submission mode** in **Check setup** or run `generate --parallel` to opt in to up to 32 rolling submissions. The next response starts as soon as a slot frees up. One-at-a-time submission remains the default.
+- Start preparing parallel connections during batch review or near the end of Quick Submit validation. Up to 24 connection setups run at once, and a temporary setup failure gets one retry before sending.
+- See the confirmed count as responses finish. The CLI saves confirmed receipts and keeps unsent responses queued when an outcome is uncertain.
+- Open **Continue batches** to resume with the same response IDs. Confirmed responses are skipped, uncertain responses require review, and a second session cannot submit the same batch concurrently.
+- Confirm valid clipboard links copied before or after the form URL prompt opens. Highlight the detected URL and **Start a new form** in green.
+
 ## 0.4.5
 
 - Use your own AI provider, model, and optional reasoning settings from **More options → Check setup**. Built-in generation stays the default, with the same batching, validation, and repair steps.

@@ -47,25 +47,34 @@ class Runner:
             **context,
         )
 
-    def run(self, *, compact=False):
+    def run(self, *, compact=False, parallel=False, preview=None):
         from .access import require_public_form
         from .config import validate_config
-        from .generator import validate_answer
         from .logger import validate_log_path
         from .routing import Routing
 
         try:
             c = self.config
             validate_config(c)
-            c._routing = Routing(c)
-            self.answers = [validate_answer(c, answer, routing=c._routing) for answer in self.answers]
             if len(self.answers) != c.count:
                 raise ValueError("Response count does not match prepared answers.")
+            c._routing = Routing(c)
             validate_log_path(c.log_file)
             require_public_form(c)
+            if parallel:
+                from .submission_wave import run_wave
+
+                return run_wave(self, preview=preview)
+            self.validate_answers()
             return self._http(compact=compact)
         finally:
             self.followups.show(self.ui)
+
+    def validate_answers(self):
+        from .generator import validate_answer
+
+        c = self.config
+        self.answers = [validate_answer(c, answer, routing=c._routing) for answer in self.answers]
 
     def _submit_one(self, client, index, answer):
         observations = []

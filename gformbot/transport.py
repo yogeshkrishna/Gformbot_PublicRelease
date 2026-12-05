@@ -9,6 +9,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import certifi
 import urllib3
+from urllib3.exceptions import TimeoutError as HTTPTimeoutError
 
 from .access import (
     FormAccessError,
@@ -149,13 +150,15 @@ def _values(question, value):
 class Client:
     """One form snapshot and reusable connection pool per execution batch."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, ssl_context=None, expected_fingerprint=None, initial_timeout=None):
         self.config = config
+        self._initial_timeout = initial_timeout
         require_public_form(config)
-        self.routes = Routing(config)
+        self.routes = getattr(config, "_routing", None) or Routing(config)
+        tls = {"ssl_context": ssl_context} if ssl_context is not None else {"ca_certs": certifi.where()}
         self.pool = urllib3.PoolManager(
             cert_reqs="CERT_REQUIRED",
-            ca_certs=certifi.where(),
+            **tls,
             timeout=urllib3.Timeout(connect=5, read=30),
             retries=False,
             headers={"User-Agent": "gformbot (public form submission)"},
@@ -176,7 +179,7 @@ class Client:
             self.url = clean_url(requested, allow_short=False)
             current = parse_form_html(document, self.url)
             require_public_form(current)
-            if schema_fingerprint(current) != schema_fingerprint(config):
+            if schema_fingerprint(current) != (expected_fingerprint or schema_fingerprint(config)):
                 raise ValueError("The form has changed since inspection. Prepare a new response plan.")
             if getattr(config, "_instructions_known", True) and current.instructions != config.instructions:
                 raise ValueError("The form instructions have changed. Prepare a new response plan.")
@@ -189,11 +192,13 @@ class Client:
             if not self.token or page.hidden.get("pageHistory") != "0":
                 raise ValueError("Google's submission fields are unrecognized; no response was sent.")
             self.endpoint = self.url.rsplit("/", 1)[0] + "/formResponse"
+            self._initial_timeout = None
         except BaseException:
             self.close()
             raise
 
     def _request(self, method, url, body=None):
+        timeouts = {"timeout": self._initial_timeout} if self._initial_timeout is not None else {}
         response = self.pool.request(
             method,
             url,
@@ -207,6 +212,7 @@ class Client:
             if body is not None
             else None,
             preload_content=False,
+            **timeouts,
         )
         try:
             data = response.read(_LIMIT + 1)
@@ -221,6 +227,9 @@ class Client:
 
     def _prepare(self, answer):
         answer = validate_answer(self.config, answer, routing=self.routes)
+        return self._encode(answer)
+
+    def _encode(self, answer):
         pages = list(self.routes.walk(answer))
         fields = [
             ("fvv", "1"),
@@ -256,10 +265,24 @@ class Client:
         return True, "HTTP request validated; nothing sent"
 
     def submit(self, answer, *, before_submit=None, observe=None):
-        pages, body = self._prepare(answer)
-        self._observe(observe, pages)
+        body = self._prepare_submission(answer, observe=observe)
         if before_submit is not None:
             before_submit()
+        message, confirmations = self._submit_prepared(body)
+        if observe is not None:
+            # Observation failures cannot turn an accepted response into a retry.
+            try:
+                observe(0, "confirmation", confirmations)
+            except Exception:
+                pass
+        return True, message
+
+    def _prepare_submission(self, answer, *, observe=None, validated=False):
+        pages, body = self._encode(answer) if validated else self._prepare(answer)
+        self._observe(observe, pages)
+        return body
+
+    def _submit_prepared(self, body):
         try:
             status, headers, document = self._request("POST", self.endpoint, body)
             # A redirect after POST is never followed by another POST. A single
@@ -278,15 +301,20 @@ class Client:
                     )
                 status, headers, document = self._request("GET", destination)
             page = _Page(document)
-            if page.errors or "pageHistory" in page.hidden and status in {200, 400}:
+            if status in {200, 400} and not page.challenge and (page.errors or "pageHistory" in page.hidden):
                 raise SubmissionRejectedError(
                     "Google redisplayed the form instead of accepting it. Check required answers and validation."
                 )
-            if status == 400:
+            if status == 400 and not page.challenge:
                 raise SubmissionRejectedError(
                     "Google rejected the response (HTTP 400). Re-inspect the form before retrying."
                 )
-            raise_for_access(document, self.endpoint, status)
+            try:
+                raise_for_access(document, self.endpoint, status)
+            except FormAccessError as exc:
+                raise SubmissionUncertainError(
+                    f"Google returned HTTP {status}. {exc} Check responses before retrying."
+                ) from exc
             expected = " ".join(self.config.confirmation_text.split())
             confirmed = (
                 status == 200
@@ -298,14 +326,24 @@ class Client:
                 )
             )
             if not confirmed:
+                if page.challenge:
+                    detail = "with a verification challenge"
+                elif status != 200:
+                    detail = "instead of a confirmation"
+                elif not page.confirmations:
+                    detail = "without an acceptance message"
+                elif page.controls:
+                    detail = "with form controls still visible"
+                else:
+                    detail = "with an unexpected acceptance message"
                 raise SubmissionUncertainError(
-                    "Google did not provide a recognizable acceptance confirmation. Check responses before retrying."
+                    f"Google returned HTTP {status} {detail}. Check responses before retrying."
                 )
         except SubmissionRejectedError:
             raise
-        except FormAccessError as exc:
+        except (HTTPTimeoutError, TimeoutError) as exc:
             raise SubmissionUncertainError(
-                f"{exc} The attempted response is uncertain; check responses before retrying."
+                "The submission timed out while waiting for Google's reply. Check responses before retrying."
             ) from exc
         except BaseException as exc:
             if isinstance(exc, SubmissionUncertainError):
@@ -313,13 +351,7 @@ class Client:
             raise SubmissionUncertainError(
                 "Submission may have reached Google, but acceptance could not be confirmed. Check responses before retrying."
             ) from exc
-        if observe is not None:
-            # Observation failures cannot turn an accepted response into a retry.
-            try:
-                observe(0, "confirmation", page.confirmations)
-            except Exception:
-                pass
-        return True, "submitted; Google confirmation received"
+        return "submitted; Google confirmation received", page.confirmations
 
     def close(self):
         self.pool.clear()

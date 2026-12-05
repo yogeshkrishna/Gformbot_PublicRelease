@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/yogeshkrishna/google_form_test_bot/master/readme/field-guide.webp" alt="GFormBot illustrated cover with a terminal and branching form cards" width="900">
+  <img src="https://raw.githubusercontent.com/yogeshkrishna/Gformbot_PublicRelease/master/readme/field-guide.webp" alt="GFormBot illustrated cover with a terminal and branching form cards" width="900">
 </p>
 
 <h1 align="center">Generate synthetic responses for your Google Form.</h1>
@@ -30,12 +30,12 @@ Use `python3` on macOS or Linux, or `py` on Windows, if that’s how you normall
 Want to submit a bunch of responses quickly?
 
 1. Select **Quick submit** with the arrow keys and Enter.
-2. Paste the link a respondent would open. Both `forms.gle` and full responder links work.
+2. Paste the link a respondent would open or confirm the green link detected on your clipboard. Both `forms.gle` and full responder links work.
 3. Enter the response count and any instructions. For answers that depend on media, add observations using the numbers in the question table, for example `Q12: The arrow points left; Q13: The card reads ABC-123`. You can also pick a guide CSV.
 4. GFormBot generates and checks the full batch, then submits automatically. If it needs more answers or manual review, it saves your work under **Continue batches**.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/yogeshkrishna/google_form_test_bot/master/readme/terminal.svg" alt="Quick submit example with a form link, five fictional event registrations, and no guide CSV." width="900">
+  <img src="https://raw.githubusercontent.com/yogeshkrishna/Gformbot_PublicRelease/master/readme/terminal.svg" alt="Quick submit example with a form link, five fictional event registrations, and no guide CSV." width="900">
 </p>
 
 **Prefer one command?** Replace `YOUR_RESPONDER_URL` with your form link.
@@ -45,7 +45,7 @@ python -m gformbot generate "YOUR_RESPONDER_URL" -n 5 -m "Vary the fictional sig
 ```
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/yogeshkrishna/google_form_test_bot/master/readme/workflow.svg" alt="Read the form, choose answers, validate the batch, and submit over HTTPS." width="900">
+  <img src="https://raw.githubusercontent.com/yogeshkrishna/Gformbot_PublicRelease/master/readme/workflow.svg" alt="Read the form, choose answers, validate the batch, and submit over HTTPS." width="900">
 </p>
 
 Choose **Start a new form** to see the form introduction and questions before choosing where the answers come from. In **Review or edit responses**, move between responses and choose **Save and finish** to save your edits together.
@@ -99,6 +99,20 @@ The form must be open to responses without Google sign-in. Account-verified emai
 
 Media links appear in the terminal as they’re found. Click **Open image** or **Open video** in a terminal with mouse support. Choose **Show media links** to copy the direct URLs. Continuing to generation or leaving the form cancels discovery.
 
+
+## Parallel submission
+
+To submit a prepared batch faster, choose **More options → Check setup → Submission mode → Parallel (experimental)**. The setting applies until you exit. GFormBot keeps up to 32 requests in flight, and responses can arrive out of order. One-at-a-time submission is the default.
+
+For a scripted run, add `--parallel` to `generate`.
+
+```sh
+gformbot generate "YOUR_RESPONDER_URL" --data answers.csv -n 200 --parallel
+```
+
+Connections can warm during review or near the end of Quick Submit validation. GFormBot checks the current form before sending.
+
+GFormBot saves confirmed receipts as they arrive. If an outcome is uncertain, it finishes checking the requests already in flight and keeps the remaining responses for **Continue batches**. Check the form’s responses before retrying an uncertain submission.
 
 ## Resume a batch or find its results
 
@@ -157,6 +171,6 @@ Clone or download the repository, then open a terminal in the folder containing 
 
 </details>
 
-[PyPI](https://pypi.org/project/gformbot/) · [Changelog](https://github.com/yogeshkrishna/google_form_test_bot/blob/master/CHANGELOG.md) · [Contributing](https://github.com/yogeshkrishna/google_form_test_bot/blob/master/CONTRIBUTING.md) · [Issues](https://github.com/yogeshkrishna/google_form_test_bot/issues) · [Security](https://github.com/yogeshkrishna/google_form_test_bot/blob/master/SECURITY.md)
+[PyPI](https://pypi.org/project/gformbot/) · [Changelog](https://github.com/yogeshkrishna/Gformbot_PublicRelease/blob/master/CHANGELOG.md) · [Contributing](https://github.com/yogeshkrishna/Gformbot_PublicRelease/blob/master/CONTRIBUTING.md) · [Issues](https://github.com/yogeshkrishna/Gformbot_PublicRelease/issues) · [Security](https://github.com/yogeshkrishna/Gformbot_PublicRelease/blob/master/SECURITY.md)
 
-[Apache 2.0 license](https://github.com/yogeshkrishna/google_form_test_bot/blob/master/LICENSE) and [MIT notice for the ChatGPT protocol adaptation](https://github.com/yogeshkrishna/google_form_test_bot/blob/master/LICENSE-chatgpt-protocol).
+[Apache 2.0 license](https://github.com/yogeshkrishna/Gformbot_PublicRelease/blob/master/LICENSE) and [MIT notice for the ChatGPT protocol adaptation](https://github.com/yogeshkrishna/Gformbot_PublicRelease/blob/master/LICENSE-chatgpt-protocol).
