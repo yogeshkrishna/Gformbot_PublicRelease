@@ -828,7 +828,9 @@ def _finish_generation_draft(config):
     config._generation_draft = None
 
 
-def _save_plan(config, answers, path=None, source="prepared", *, cleanup_on_success=True, artifacts=None):
+def _save_plan(
+    config, answers, path=None, source="prepared", *, cleanup_on_success=True, artifacts=None, warmup=None
+):
     from .generator import validate_answer
     from .inspector import schema_fingerprint
     from .routing import Routing
@@ -836,7 +838,16 @@ def _save_plan(config, answers, path=None, source="prepared", *, cleanup_on_succ
     if len(answers) != config.count:
         raise ValueError("Prepared response count does not match the requested count.")
     routes = Routing(config)
-    answers = [validate_answer(config, answer, routing=routes) for answer in answers]
+    if warmup is None:
+        answers = [validate_answer(config, answer, routing=routes) for answer in answers]
+    else:
+        from itertools import islice
+
+        ready_at = (9 * len(answers) + 9) // 10
+        checked = (validate_answer(config, answer, routing=routes) for answer in answers)
+        answers = list(islice(checked, ready_at))
+        warmup()
+        answers.extend(checked)
     target = clean_path(path) if path else _available_path("gformbot-responses.json")
     if target.exists():
         raise ValueError(f"Output already exists: {target}. Choose a different filename.")
@@ -1152,10 +1163,10 @@ def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=Fa
         _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
 
 
-def _start_submission_warmup(config, count, connections):
+def _start_submission_warmup(config, count, connections, *, quick=False):
     from .submission_wave import SubmissionWarmup
 
-    preview = SubmissionWarmup(config, count)
+    preview = SubmissionWarmup(config, count, quick=quick)
     connections.callback(preview.close)
     return preview
 
@@ -1327,8 +1338,9 @@ def _select_saved_preview():
             _info(str(exc))
 
 
-def _prepare_ai_answers(config, reference, instructions, *, save_csv=False):
-    answers = _generate(config, reference, instructions)
+def _prepare_ai_answers(config, reference, instructions, *, save_csv=False, review_progress=None):
+    options = {"review_progress": review_progress} if review_progress is not None else {}
+    answers = _generate(config, reference, instructions, **options)
     if save_csv:
         from .generator import write_csv
 
@@ -1598,20 +1610,41 @@ def _quick_submit():
         lambda _: _ask_text("Extra instructions (optional)", completed=True),
         lambda _: _quick_reference(),
     )
-    try:
-        with console.status("Reading form..."):
-            config = _run_inspect(url, display=False)
-        _info(f"Form: {config.form_title or 'Untitled form'}")
-        config.count = count
-        reference = _import_profiles(config, like, preview=False) if like else None
-        answers = _prepare_ai_answers(config, reference, message)
-        path = _save_plan(config, answers, source="reference" if like else "fresh")
-    except FileSelectionCancelled:
-        _info("No guide imported. Start Quick submit again to choose a different CSV or skip it.")
-    except (OSError, ValueError) as exc:
-        console.print(Text(f"Quick submit could not finish: {exc}", style="yellow"))
-    else:
-        _submit_wizard_plan(config, answers, path, automatic=True)
+    with ExitStack() as connections:
+        preview = None
+        parallel = count > 1 and _parallel_enabled()
+
+        def warmup():
+            nonlocal preview
+            if preview is None:
+                preview = _start_submission_warmup(config, count, connections, quick=True)
+
+        def review_progress(checked, total):
+            if checked < total and checked * 10 >= total * 9:
+                warmup()
+
+        try:
+            with console.status("Reading form..."):
+                config = _run_inspect(url, display=False)
+            _info(f"Form: {config.form_title or 'Untitled form'}")
+            config.count = count
+            reference = _import_profiles(config, like, preview=False) if like else None
+            options = {"review_progress": review_progress} if parallel else {}
+            answers = _prepare_ai_answers(config, reference, message, **options)
+            if getattr(config, "_quality_warnings", None):
+                connections.close()
+                preview = None
+                options = {}
+            else:
+                options = {"warmup": warmup} if parallel and preview is None else {}
+            path = _save_plan(config, answers, source="reference" if like else "fresh", **options)
+        except FileSelectionCancelled:
+            _info("No guide imported. Start Quick submit again to choose a different CSV or skip it.")
+        except (OSError, ValueError) as exc:
+            console.print(Text(f"Quick submit could not finish: {exc}", style="yellow"))
+        else:
+            options = {"preview": preview} if preview is not None else {}
+            _submit_wizard_plan(config, answers, path, automatic=True, **options)
 
 
 def _submission_mode():

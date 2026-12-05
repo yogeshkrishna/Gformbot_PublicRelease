@@ -30,6 +30,7 @@ _REVIEW_WORKERS = 4
 _REVIEW_SLOTS = Semaphore(_REVIEW_WORKERS)
 _PREVIEW_LIFETIME = 8
 _PREVIEW_TIMEOUT = 2
+_QUICK_WARMUP_DELAY = 0.35
 _RETRYABLE_SETUP = (ConnectTimeoutError, ReadTimeoutError, ProtocolError, ConnectionError, TimeoutError)
 _RECEIPT_WINDOW = 0.01
 _INTERRUPT_INTERVAL = 0.25
@@ -72,7 +73,7 @@ def _close_preview_client(future):
 class SubmissionWarmup:
     """Open read-only form connections during final checks or batch review."""
 
-    def __init__(self, config, count):
+    def __init__(self, config, count, *, quick=False):
         self._config = config
         self._deadline = monotonic() + _PREVIEW_LIFETIME
         self.context = None
@@ -83,9 +84,13 @@ class SubmissionWarmup:
         # The review code replaces the config on edit. Execution attributes are
         # assigned later, so keep those separate from the speculative reads.
         with suppress(RuntimeError):
-            Thread(target=self._start, args=(snapshot,), name="gformbot-review", daemon=True).start()
+            Thread(target=self._start, args=(snapshot, quick), name="gformbot-review", daemon=True).start()
 
-    def _start(self, config):
+    def _start(self, config, quick):
+        # If Quick Submit finishes promptly, foreground setup can take over
+        # before we spend any requests on speculative connections.
+        if quick and self._released.wait(_QUICK_WARMUP_DELAY):
+            return
         queue = SimpleQueue()
         futures = tuple(self._futures)
         if not futures:
@@ -131,7 +136,7 @@ class SubmissionWarmup:
             finally:
                 background_slots.release()
 
-        workers = min(len(futures), _REVIEW_WORKERS)
+        workers = 1 if quick else min(len(futures), _REVIEW_WORKERS)
         for _ in range(workers - 1):
             with suppress(RuntimeError):
                 Thread(target=warm, name="gformbot-review", daemon=True).start()

@@ -829,3 +829,40 @@ def test_speculative_and_foreground_gets_share_connection_limit(monkeypatch):
     assert review_closed.wait(timeout=5)
     assert peak == 2
     assert calls == [("GET", True), ("GET", False), ("GET", False)]
+
+
+@pytest.mark.parametrize("continue_to_submit", [False, True])
+def test_short_quick_warmup_can_be_cancelled_before_opening_connections(monkeypatch, continue_to_submit):
+    from gformbot import submission_wave
+
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    calls = []
+    background = []
+
+    def request(self, method, url, body=None):
+        calls.append((method, self._initial_timeout))
+        return 200, {}, markup
+
+    class TrackingThread(submission_wave.Thread):
+        def start(self):
+            background.append(self)
+            super().start()
+
+    monkeypatch.setattr(submission_wave, "Thread", TrackingThread)
+    monkeypatch.setattr(submission_wave, "_QUICK_WARMUP_DELAY", 60)
+    monkeypatch.setattr(transport.Client, "_request", request)
+    preview = submission_wave.SubmissionWarmup(config, 2, quick=True)
+    try:
+        if continue_to_submit:
+            with submission_wave._connections(config, 2, preview=preview) as (_, futures):
+                for future in futures:
+                    assert future.result(timeout=5).token == "fixture-token"
+    finally:
+        preview.close()
+        for worker in background:
+            worker.join(timeout=2)
+            assert not worker.is_alive()
+
+    assert len(background) == 1
+    assert calls == ([("GET", None)] * 2 if continue_to_submit else [])

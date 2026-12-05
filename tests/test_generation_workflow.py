@@ -56,8 +56,9 @@ def test_short_reviews_share_one_request_across_routes(monkeypatch):
             QuestionConfig(page, f"Section {page} feedback", "textarea", page=page) for page in range(2, 6)
         ],
     )
-    job = Generation(config, None, "")
-    monkeypatch.setattr(job, "_save", lambda: None)
+    checkpoints = []
+    job = Generation(config, None, "", review_progress=lambda done, total: checkpoints.append((done, total)))
+    monkeypatch.setattr(job, "_save", lambda: checkpoints.append(len(job.review["checked"])))
     profiles = {
         number: {"route": [1, page], "answers": {page: f"Feedback {number}"}, "review_keys": [page]}
         for number, page in enumerate([2, 3, 4, 5, 2], 1)
@@ -74,6 +75,7 @@ def test_short_reviews_share_one_request_across_routes(monkeypatch):
 
     job._review(ask, [], profiles)
     assert sorted(job.review["checked"]) == [1, 2, 3, 4, 5]
+    assert checkpoints == [5, (5, 5)]
     assert len(requests) == 1
     assert set(requests[0]["form"]["questions"]) == {"2", "3", "4", "5"}
 

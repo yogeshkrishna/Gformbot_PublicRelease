@@ -79,6 +79,7 @@ class Generation:
         progress=None,
         stage_progress=None,
         phase_progress=None,
+        review_progress=None,
         status=None,
         on_wait=None,
         api_options=None,
@@ -90,6 +91,7 @@ class Generation:
         self.progress, self.status = progress, status or (lambda _: None)
         self.stage_progress = stage_progress
         self.phase_progress = phase_progress or (lambda _: None)
+        self.review_progress = review_progress
         self.on_wait = on_wait
         self.options = draft.options if draft else {"policy": policy or {}}
         self._api_options, self._api_key = api_options, api_key
@@ -458,7 +460,10 @@ class Generation:
             if reviewed:
                 self._remember_review(reviewed)
                 self._save()
-                self._report_progress("review", len(self.review["checked"]), len(profiles), "Quality checked")
+                checked = len(self.review["checked"])
+                self._report_progress("review", checked, len(profiles), "Quality checked")
+                if failure is None and self.review_progress is not None and not self.review["issues"]:
+                    self.review_progress(checked, len(profiles))
             if failure is not None:
                 raise failure
             return reviewed, len(reply.encode("utf-8")) if isinstance(reply, str) else 0
