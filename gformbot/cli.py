@@ -41,7 +41,7 @@ from .config import (
 from .terminal import (
     GenerationProgress,
     PromptBack,
-    accent_choice,
+    accent_choices,
     discard_pending_input,
     interactive_input,
     prompt_steps,
@@ -57,6 +57,7 @@ _API_SETTINGS = "gformbot.api_settings"
 _PARALLEL_SUBMISSION = "gformbot.parallel_submission"
 _SERIAL_MODE = "One at a time"
 _PARALLEL_MODE = "Parallel (experimental)"
+_START_ACCENTS = {"quick": "#d3a6ff", "new": "#6bd8a2"}
 
 
 @dataclass
@@ -153,7 +154,7 @@ def _ask_select(message, choices, default=None, *, media=None):
             pointer=">",
         )
         if message == "Start" and not console.no_color:
-            accent_choice(prompt, "quick")
+            accent_choices(prompt, _START_ACCENTS)
         if media is not None and media.media and console.is_terminal and not console.legacy_windows:
             _attach_media(prompt.application, media)
         value = run_prompt(prompt)
@@ -162,7 +163,8 @@ def _ask_select(message, choices, default=None, *, media=None):
         return value
     console.print(Text(message))
     for index, choice in enumerate(choices, 1):
-        style = "bold magenta" if message == "Start" and choice.value == "quick" else ""
+        color = _START_ACCENTS.get(choice.value) if message == "Start" else None
+        style = f"bold {color}" if color else ""
         console.print(
             Text(f"  {index}. {choice.name}" + (" (default)" if choice.value == default else ""), style=style)
         )

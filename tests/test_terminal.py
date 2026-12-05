@@ -121,3 +121,22 @@ def test_backspace_requires_two_presses_after_text_is_empty(keys, expected):
                 assert terminal.run_prompt(prompt, typing=True) == expected
     finally:
         terminal.wizard_navigation.reset(token)
+
+
+def test_start_accents_only_color_the_matching_labels():
+    from types import SimpleNamespace
+
+    from gformbot.terminal import accent_choices
+
+    def render(choice):
+        return [("class:pointer", ">"), ("class:choice", choice["name"])]
+
+    control = SimpleNamespace(_get_normal_text=render, _get_hover_text=render)
+    accent_choices(SimpleNamespace(content_control=control), {"quick": "#d3a6ff", "new": "#6bd8a2"})
+    for render_row in (control._get_normal_text, control._get_hover_text):
+        assert render_row({"value": "new", "name": "Start a new form"}) == [
+            ("class:pointer", ">"),
+            ("class:choice fg:#6bd8a2 bold", "Start a new form"),
+        ]
+        assert render_row({"value": "quick", "name": "Quick submit"})[-1][0] == "class:choice fg:#d3a6ff bold"
+        assert render_row({"value": "exit", "name": "Exit"})[-1][0] == "class:choice"

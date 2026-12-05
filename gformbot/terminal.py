@@ -292,16 +292,16 @@ def prompt_steps(*steps):
     return answers
 
 
-def accent_choice(prompt, value):
-    """Style the start shortcut in both highlighted and unhighlighted rows."""
+def accent_choices(prompt, colors):
+    """Apply menu accents in both highlighted and unhighlighted rows."""
     control = prompt.content_control
 
     def decorate(render):
         def render_choice(choice):
             parts = render(choice)
-            if choice["value"] == value:
+            if color := colors.get(choice["value"]):
                 return [
-                    (style + " fg:#d3a6ff bold" if text == choice["name"] else style, text)
+                    (f"{style} fg:{color} bold" if text == choice["name"] else style, text)
                     for style, text in parts
                 ]
             return parts
