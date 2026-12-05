@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -837,7 +839,7 @@ def _save_plan(config, answers, path=None, source="prepared", *, cleanup_on_succ
         raise ValueError(f"Output already exists: {target}. Choose a different filename.")
     if config.pool_file and target.resolve() == clean_path(config.pool_file).resolve():
         raise ValueError("A plan cannot overwrite the source CSV.")
-    from .artifacts import describe
+    from .artifacts import describe, digest
 
     draft = getattr(config, "_generation_draft", None)
     payload = {
@@ -872,6 +874,7 @@ def _save_plan(config, answers, path=None, source="prepared", *, cleanup_on_succ
                 target = _available_path("gformbot-responses.json")
                 continue
             atomic_json(target, payload)
+            config._plan_digest = digest(target)
             break
     from .previews import remember
 
@@ -940,10 +943,12 @@ def _load_plan(path):
     from .routing import Routing
 
     try:
-        payload = json.loads(clean_path(path).read_text(encoding="utf-8-sig"))
+        snapshot = clean_path(path).read_bytes()
+        payload = json.loads(snapshot.decode("utf-8-sig"))
         if payload.get("schema_version") not in (1, 2) or payload.get("kind") != "gformbot-run":
             raise ValueError("Unknown response plan format.")
         config = config_from_dict(payload["config"])
+        config._plan_digest = hashlib.sha256(snapshot).hexdigest()
         config._instructions_known = "instructions" in payload["config"]
         if schema_fingerprint(config) != payload["form_fingerprint"]:
             raise ValueError("The plan's form schema was changed; prepare a fresh plan.")
@@ -980,12 +985,12 @@ def _load_plan(path):
     return config, answers
 
 
-def _track_plan(config, answers, path, expected_digest, *, interactive=None):
+def _track_plan(config, answers, path, expected_digest, *, interactive=None, session=None):
     from .state import Session, UncertainSubmission
 
-    path = clean_path(path)
-    payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    session = Session(path, payload, expected_digest)
+    if session is None:
+        path = clean_path(path)
+        session = Session(path, json.loads(path.read_text(encoding="utf-8-sig")), expected_digest)
     for index in session.uncertain():
         if interactive is False or not interactive_input():
             raise UncertainSubmission(
@@ -1008,7 +1013,7 @@ def _track_plan(config, answers, path, expected_digest, *, interactive=None):
         raise ValueError(
             "Every response in this batch was already confirmed submitted. Return to Start or create a new batch."
         )
-    warnings = _quality_warnings(payload, set(session.ids))
+    warnings = _quality_warnings(session.payload, set(session.ids))
     if warnings:
         if interactive is False:
             raise ValueError(
@@ -1031,6 +1036,17 @@ def _track_plan(config, answers, path, expected_digest, *, interactive=None):
     if session.confirmed:
         _info(f"Skipping {len(session.confirmed)} confirmed response(s); {config.count} remain.")
     return [answers[i - 1] for i in session.ids]
+
+
+@contextmanager
+def _locked_submission(config, answers, path, *, interactive=None):
+    from .artifacts import digest
+    from .state import Session
+
+    path = clean_path(path)
+    expected = getattr(config, "_plan_digest", None) or digest(path)
+    with Session.open_for_submission(path, expected) as session:
+        yield _track_plan(config, answers, path, expected, interactive=interactive, session=session)
 
 
 def _show_answer(answer, config, index=1, *, sample=False):
@@ -1115,29 +1131,21 @@ def _edit_batch(config, answers, path):
 
 
 def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=False):
-    from .artifacts import digest
-
     try:
-        remaining = _track_plan(config, answers, path, digest(path), interactive=False if automatic else None)
-    except (OSError, ValueError) as exc:
-        _info(f"Could not submit this batch: {exc}")
-        _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
-        return
-    if not remaining:
-        from .execution import submission_counts
+        with _locked_submission(config, answers, path, interactive=False if automatic else None) as remaining:
+            if remaining:
+                save_config(config, DEFAULT_CONFIG_NAME)
+                finished = _run_submit(config, answers=remaining, compact=automatic)
+            else:
+                from .execution import submission_counts
 
-        counts = submission_counts(config, len(config._submitted_indices), len(answers))
-        _info(f"Finished: {counts}.")
-        _finish_plan(path, config._plan_digest, keep_files=keep_files)
-        return
-    try:
-        save_config(config, DEFAULT_CONFIG_NAME)
-        finished = _run_submit(config, answers=remaining, compact=automatic)
+                counts = submission_counts(config, len(config._submitted_indices), len(answers))
+                _info(f"Finished: {counts}.")
+                finished = True
+            _finish_plan(path, config._plan_digest, keep_files=keep_files or finished is False)
     except (OSError, ValueError) as exc:
         _info(f"Could not finish submission: {exc}")
         _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
-        return
-    _finish_plan(path, config._plan_digest, keep_files=keep_files or finished is False)
 
 
 def _manage_batch(config, answers, path, *, keep_files=False):
@@ -1854,8 +1862,6 @@ def _command_answers(
 @_response_options
 def generate(url, count, message, like, data, date_order=None, quality=None):
     """Generate answers and submit them automatically over HTTP."""
-    from .artifacts import digest
-
     config, answers, path, owned = _command_answers(
         url,
         count,
@@ -1865,9 +1871,9 @@ def generate(url, count, message, like, data, date_order=None, quality=None):
         date_order,
         quality=quality,
     )
-    remaining = _track_plan(config, answers, path, digest(path), interactive=False)
-    finished = _run_submit(config, answers=remaining, compact=True)
-    _finish_plan(path, config._plan_digest, keep_files=not owned or finished is False)
+    with _locked_submission(config, answers, path, interactive=False) as remaining:
+        finished = _run_submit(config, answers=remaining, compact=True)
+        _finish_plan(path, config._plan_digest, keep_files=not owned or finished is False)
 
 
 @cli.command()

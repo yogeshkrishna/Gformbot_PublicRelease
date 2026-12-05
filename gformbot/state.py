@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from . import previews
@@ -239,6 +239,27 @@ def atomic_json(path: Path, payload: dict, *, compact=False):
 
 class Session:
     """Track original response IDs independently of display logs and plan copies."""
+
+    @classmethod
+    @contextmanager
+    def open_for_submission(cls, path: Path, expected_digest: str):
+        """Own a stable batch identity across reconciliation, submission and cleanup."""
+        from .locking import FileLockError, file_lock
+
+        snapshot = path.read_bytes()
+        if hashlib.sha256(snapshot).hexdigest() != expected_digest:
+            raise ValueError(
+                "The saved preview changed while you were reviewing it. Reopen it before running."
+            )
+        payload = json.loads(snapshot.decode("utf-8-sig"))
+        lock_path = previews.index_path().with_name("submission-locks") / batch_id(payload)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(file_lock(lock_path))
+            except FileLockError as exc:
+                raise ValueError("This batch is already running in another GFormBot session.") from exc
+            yield cls(path, payload, expected_digest)
 
     def __init__(self, path: Path, payload: dict, expected_digest: str):
         from .artifacts import digest
