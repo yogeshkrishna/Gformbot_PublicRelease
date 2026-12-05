@@ -9,6 +9,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import certifi
 import urllib3
+from urllib3.exceptions import TimeoutError as HTTPTimeoutError
 
 from .access import (
     FormAccessError,
@@ -278,15 +279,20 @@ class Client:
                     )
                 status, headers, document = self._request("GET", destination)
             page = _Page(document)
-            if page.errors or "pageHistory" in page.hidden and status in {200, 400}:
+            if status in {200, 400} and not page.challenge and (page.errors or "pageHistory" in page.hidden):
                 raise SubmissionRejectedError(
                     "Google redisplayed the form instead of accepting it. Check required answers and validation."
                 )
-            if status == 400:
+            if status == 400 and not page.challenge:
                 raise SubmissionRejectedError(
                     "Google rejected the response (HTTP 400). Re-inspect the form before retrying."
                 )
-            raise_for_access(document, self.endpoint, status)
+            try:
+                raise_for_access(document, self.endpoint, status)
+            except FormAccessError as exc:
+                raise SubmissionUncertainError(
+                    f"Google returned HTTP {status}. {exc} Check responses before retrying."
+                ) from exc
             expected = " ".join(self.config.confirmation_text.split())
             confirmed = (
                 status == 200
@@ -298,14 +304,24 @@ class Client:
                 )
             )
             if not confirmed:
+                if page.challenge:
+                    detail = "with a verification challenge"
+                elif status != 200:
+                    detail = "instead of a confirmation"
+                elif not page.confirmations:
+                    detail = "without an acceptance message"
+                elif page.controls:
+                    detail = "with form controls still visible"
+                else:
+                    detail = "with an unexpected acceptance message"
                 raise SubmissionUncertainError(
-                    "Google did not provide a recognizable acceptance confirmation. Check responses before retrying."
+                    f"Google returned HTTP {status} {detail}. Check responses before retrying."
                 )
         except SubmissionRejectedError:
             raise
-        except FormAccessError as exc:
+        except (HTTPTimeoutError, TimeoutError) as exc:
             raise SubmissionUncertainError(
-                f"{exc} The attempted response is uncertain; check responses before retrying."
+                "The submission timed out while waiting for Google's reply. Check responses before retrying."
             ) from exc
         except BaseException as exc:
             if isinstance(exc, SubmissionUncertainError):

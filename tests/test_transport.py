@@ -187,6 +187,8 @@ def test_journal_intent_can_abort_before_any_post(monkeypatch):
         Response(200, '<div class="vHW8K">Different confirmation</div>'),
         Response(200, "<h1>You have already responded</h1>"),
         Response(403, "<h1>You need permission</h1>"),
+        Response(429, '<div role="alert">Please wait</div>'),
+        Response(400, '<div class="g-recaptcha"></div>'),
         Response(503, ""),
         OSError("private transport details"),
     ],
@@ -204,6 +206,21 @@ def test_unproven_acceptance_is_uncertain_and_never_retried(monkeypatch, respons
     assert [call[0] for call in pool.calls] == ["GET", "POST"]
     assert all(stage != "confirmation" for _, stage, _ in observed)
     assert pool.cleared
+
+
+@pytest.mark.parametrize(
+    "reply, reason",
+    [
+        (Response(200, "<p>Unexpected reply</p>"), "HTTP 200 without an acceptance message"),
+        (Response(200, '<div class="vHW8K">Different receipt</div>'), "unexpected acceptance message"),
+        (Response(429, ""), "HTTP 429"),
+        (TimeoutError(), "timed out while waiting"),
+    ],
+)
+def test_uncertain_receipt_names_the_reply_category(monkeypatch, reply, reason):
+    config, _, _ = fixture_client(monkeypatch, reply)
+    with transport.Client(config) as client, pytest.raises(SubmissionUncertainError, match=reason):
+        client.submit({1: "Answer"})
 
 
 @pytest.mark.parametrize(
