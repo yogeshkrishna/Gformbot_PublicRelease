@@ -47,7 +47,7 @@ class Runner:
             **context,
         )
 
-    def run(self, *, compact=False, parallel=False):
+    def run(self, *, compact=False, parallel=False, preview=None):
         from .access import require_public_form
         from .config import validate_config
         from .logger import validate_log_path
@@ -64,7 +64,7 @@ class Runner:
             if parallel:
                 from .submission_wave import run_wave
 
-                return run_wave(self)
+                return run_wave(self, preview=preview)
             self.validate_answers()
             return self._http(compact=compact)
         finally:

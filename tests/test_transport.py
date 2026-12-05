@@ -606,6 +606,109 @@ def test_aborted_parallel_setup_does_not_open_waiting_connections(monkeypatch):
     assert calls == ["GET"]
 
 
+@pytest.mark.parametrize("case", ["submit", "back", "changed", "expired", "timeout", "busy"])
+def test_prepared_parallel_batch_warms_while_waiting_for_submit(monkeypatch, tmp_path, case):
+    from time import monotonic
+
+    from click import Context
+
+    from gformbot import cli, submission_wave
+    from gformbot.state import Journal, batch_id
+
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    answers = [{1: "First prepared answer"}, {1: "Second prepared answer"}]
+    if case == "back":
+        answers.append({1: "Queued third answer"})
+        monkeypatch.setattr(submission_wave, "_REVIEW_SLOTS", Semaphore(1))
+    config.count = len(answers)
+    monkeypatch.chdir(tmp_path)
+    plan = cli._save_plan(config, answers, cleanup_on_success=False)
+    journal = Journal(batch_id(json.loads(plan.read_text(encoding="utf-8"))))
+
+    speculative, fresh, posted, closed = [], [], [], []
+    ready, cleaned, released, allowed = Event(), Event(), Event(), Event()
+    lock = Lock()
+    offset = 0
+    warmups = []
+    original_warmup = submission_wave.SubmissionWarmup
+
+    def warmup(*args, **kwargs):
+        preview = original_warmup(*args, **kwargs)
+        warmups.append(preview)
+        return preview
+
+    def request(self, method, url, body=None):
+        if method == "GET":
+            if self._initial_timeout is not None:
+                speculative.append(self)
+                ready.set()
+                if case in {"back", "busy"}:
+                    assert released.wait(timeout=8), "The CLI waited for the speculative GET."
+                if case == "timeout":
+                    raise OSError("Timed out during review")
+            else:
+                fresh.append(self)
+                if case == "changed":
+                    return 200, {}, document([item(1, "Changed answer prompt", 0)]) + FIELDS
+            return 200, {}, markup
+        assert method == "POST" and allowed.is_set()
+        value = parse_qs(body.decode())["entry.1"][0]
+        with lock:
+            posted.append((self, value))
+        return 200, {}, CONFIRMED
+
+    close = transport.Client.close
+
+    def close_client(self):
+        close(self)
+        with lock:
+            closed.append(self)
+            if self in speculative:
+                cleaned.set()
+
+    def choose(count):
+        nonlocal offset
+        assert count == len(answers)
+        assert ready.wait(timeout=5), "The parallel connections did not start before the action menu."
+        assert not posted and not fresh and journal.states() == {}
+        if case in {"submit", "changed", "expired"}:
+            warmups[0]._futures[0].result(timeout=5)
+        if case == "expired":
+            offset = submission_wave._PREVIEW_LIFETIME + 1
+        if case == "back":
+            return "back"
+        allowed.set()
+        return "submit"
+
+    monkeypatch.setattr(transport.Client, "_request", request)
+    monkeypatch.setattr(transport.Client, "close", close_client)
+    monkeypatch.setattr(submission_wave, "monotonic", lambda: monotonic() + offset)
+    monkeypatch.setattr(submission_wave, "SubmissionWarmup", warmup)
+    monkeypatch.setattr(cli, "_next_action", choose)
+    try:
+        with Context(cli.cli) as ctx:
+            ctx.meta[cli._PARALLEL_SUBMISSION] = True
+            cli._manage_batch(config, answers, plan, keep_files=True)
+        if case in {"back", "busy"}:
+            assert not cleaned.is_set(), "The menu waited for the active connection."
+    finally:
+        released.set()
+
+    assert cleaned.wait(timeout=5)
+    assert len(speculative) == 1 and set(closed) == set(speculative + fresh)
+    assert plan.is_file()
+    if case in {"submit", "expired", "timeout", "busy"}:
+        assert len(fresh) == (1 if case == "submit" else 2)
+        expected = fresh + speculative if case == "submit" else fresh
+        assert {client for client, _ in posted} == set(expected)
+        assert sorted(value for _, value in posted) == [row[1] for row in answers]
+        assert journal.states() == {1: "confirmed", 2: "confirmed"}
+    else:
+        assert len(fresh) == (1 if case == "changed" else 0)
+        assert not posted and journal.states() == {}
+
+
 @pytest.mark.parametrize(
     "first_error", [TimeoutError("connect timed out"), ReadTimeoutError(None, URL, "read timed out")]
 )
@@ -660,3 +763,69 @@ def test_parallel_setup_stops_retrying_read_failures(monkeypatch, failure, expec
     with submission_wave._connections(config, 1) as (_, (future,)), pytest.raises(expected_exception):
         future.result()
     assert calls == ["GET"] * attempts
+
+
+def test_speculative_and_foreground_gets_share_connection_limit(monkeypatch):
+    from gformbot import submission_wave
+
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    review_ready, foreground_ready, overflow = Event(), Event(), Event()
+    release, review_closed = Event(), Event()
+    lock = Lock()
+    active = peak = 0
+    calls, speculative_clients = [], set()
+
+    def request(self, method, url, body=None):
+        nonlocal active, peak
+        with lock:
+            speculative = self._initial_timeout is not None
+            calls.append((method, speculative))
+            active += 1
+            peak = max(peak, active)
+            if active > 2:
+                overflow.set()
+            if speculative:
+                speculative_clients.add(self)
+                review_ready.set()
+            else:
+                foreground_ready.set()
+        try:
+            assert release.wait(timeout=8)
+            return 200, {}, markup
+        finally:
+            with lock:
+                active -= 1
+
+    close = transport.Client.close
+
+    def close_client(self):
+        close(self)
+        with lock:
+            if self in speculative_clients:
+                review_closed.set()
+
+    monkeypatch.setattr(submission_wave, "_REVIEW_SLOTS", Semaphore(1))
+    monkeypatch.setattr(submission_wave, "_OPENING_SLOTS", Semaphore(2))
+    monkeypatch.setattr(transport.Client, "_request", request)
+    monkeypatch.setattr(transport.Client, "close", close_client)
+    preview = submission_wave.SubmissionWarmup(config, 2)
+    try:
+        assert review_ready.wait(timeout=5)
+        with submission_wave._connections(config, 2, preview=preview) as (_, futures):
+            try:
+                assert foreground_ready.wait(timeout=5)
+                assert not overflow.wait(timeout=0.25)
+                with lock:
+                    assert active == 2
+            finally:
+                release.set()
+            for future in futures:
+                assert future.result().token == "fixture-token"
+    finally:
+        release.set()
+        preview.close()
+
+    assert review_closed.wait(timeout=5)
+    assert peak == 2
+    assert calls == [("GET", True), ("GET", False), ("GET", False)]

@@ -150,8 +150,9 @@ def _values(question, value):
 class Client:
     """One form snapshot and reusable connection pool per execution batch."""
 
-    def __init__(self, config, *, ssl_context=None, expected_fingerprint=None):
+    def __init__(self, config, *, ssl_context=None, expected_fingerprint=None, initial_timeout=None):
         self.config = config
+        self._initial_timeout = initial_timeout
         require_public_form(config)
         self.routes = getattr(config, "_routing", None) or Routing(config)
         tls = {"ssl_context": ssl_context} if ssl_context is not None else {"ca_certs": certifi.where()}
@@ -191,11 +192,13 @@ class Client:
             if not self.token or page.hidden.get("pageHistory") != "0":
                 raise ValueError("Google's submission fields are unrecognized; no response was sent.")
             self.endpoint = self.url.rsplit("/", 1)[0] + "/formResponse"
+            self._initial_timeout = None
         except BaseException:
             self.close()
             raise
 
     def _request(self, method, url, body=None):
+        timeouts = {"timeout": self._initial_timeout} if self._initial_timeout is not None else {}
         response = self.pool.request(
             method,
             url,
@@ -209,6 +212,7 @@ class Client:
             if body is not None
             else None,
             preload_content=False,
+            **timeouts,
         )
         try:
             data = response.read(_LIMIT + 1)

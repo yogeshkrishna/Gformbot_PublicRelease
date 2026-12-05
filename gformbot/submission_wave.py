@@ -3,15 +3,17 @@
 import json
 import signal
 from collections import Counter
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager, suppress
+from copy import copy
 from itertools import cycle
 from queue import Empty, SimpleQueue
-from threading import Event, Semaphore, current_thread, main_thread
+from threading import Event, Lock, Semaphore, Thread, current_thread, main_thread
 from time import monotonic
 
 import certifi
+from urllib3 import Timeout
 from urllib3.exceptions import ConnectTimeoutError, HTTPError, ProtocolError, ReadTimeoutError
 from urllib3.util.ssl_ import create_urllib3_context
 
@@ -24,6 +26,10 @@ from .transport import Client
 MAX_IN_FLIGHT = 32
 _MAX_WARMING = 24
 _OPENING_SLOTS = Semaphore(_MAX_WARMING)
+_REVIEW_WORKERS = 4
+_REVIEW_SLOTS = Semaphore(_REVIEW_WORKERS)
+_PREVIEW_LIFETIME = 8
+_PREVIEW_TIMEOUT = 2
 _RETRYABLE_SETUP = (ConnectTimeoutError, ReadTimeoutError, ProtocolError, ConnectionError, TimeoutError)
 _RECEIPT_WINDOW = 0.01
 _INTERRUPT_INTERVAL = 0.25
@@ -58,8 +64,102 @@ def _tls_context():
     return context
 
 
+def _close_preview_client(future):
+    if not future.cancelled() and future.exception() is None:
+        future.result().close()
+
+
+class SubmissionWarmup:
+    """Open read-only form connections during final checks or batch review."""
+
+    def __init__(self, config, count):
+        self._config = config
+        self._deadline = monotonic() + _PREVIEW_LIFETIME
+        self.context = None
+        self._lock = Lock()
+        self._released = Event()
+        self._futures = [Future() for _ in range(min(count, MAX_IN_FLIGHT) - 1)]
+        snapshot = copy(config)
+        # The review code replaces the config on edit. Execution attributes are
+        # assigned later, so keep those separate from the speculative reads.
+        with suppress(RuntimeError):
+            Thread(target=self._start, args=(snapshot,), name="gformbot-review", daemon=True).start()
+
+    def _start(self, config):
+        queue = SimpleQueue()
+        futures = tuple(self._futures)
+        if not futures:
+            return
+        try:
+            context, fingerprint = _tls_context(), schema_fingerprint(config)
+        except (ValueError, OSError):
+            self.close()
+            return
+        self.context = context
+        for future in futures:
+            queue.put(future)
+
+        def warm():
+            background_slots, opening_slots = _REVIEW_SLOTS, _OPENING_SLOTS
+            if not background_slots.acquire(blocking=False):
+                return
+            try:
+                while not self._released.is_set() and monotonic() < self._deadline:
+                    try:
+                        future = queue.get_nowait()
+                    except Empty:
+                        return
+                    # Speculative reads share the setup budget and never wait
+                    # for a slot that foreground setup may already need.
+                    if not opening_slots.acquire(blocking=False):
+                        return
+                    try:
+                        if future.set_running_or_notify_cancel():
+                            try:
+                                client = Client(
+                                    config,
+                                    ssl_context=context,
+                                    expected_fingerprint=fingerprint,
+                                    initial_timeout=Timeout(connect=_PREVIEW_TIMEOUT, read=_PREVIEW_TIMEOUT),
+                                )
+                            except Exception as exc:
+                                future.set_exception(exc)
+                            else:
+                                future.set_result(client)
+                    finally:
+                        opening_slots.release()
+            finally:
+                background_slots.release()
+
+        workers = min(len(futures), _REVIEW_WORKERS)
+        for _ in range(workers - 1):
+            with suppress(RuntimeError):
+                Thread(target=warm, name="gformbot-review", daemon=True).start()
+        warm()
+        if not self._released.wait(max(0, self._deadline - monotonic())):
+            self.close()
+
+    def take(self, config, limit):
+        adopted = []
+        reusable = config is self._config and monotonic() < self._deadline
+        with self._lock:
+            futures, self._futures = self._futures, []
+            self._released.set()
+        for future in futures:
+            if future.cancel():
+                continue  # Leave idle slots for ordinary submission setup.
+            if reusable and len(adopted) < limit and future.done() and future.exception() is None:
+                adopted.append(future)
+            else:
+                future.add_done_callback(_close_preview_client)
+        return adopted
+
+    def close(self):
+        self.take(None, 0)
+
+
 @contextmanager
-def _connections(config, count):
+def _connections(config, count, preview=None):
     closing = Event()
     opened = SimpleQueue()
 
@@ -78,19 +178,24 @@ def _connections(config, count):
                     return client
 
     pool = ThreadPoolExecutor(max_workers=count, thread_name_prefix="gformbot-submit")
+    # Reserve one ordinary GET so approval always checks the current form.
+    prefetched = preview.take(config, count - 1) if preview is not None else ()
     futures = []
     try:
-        context = _tls_context()
+        context = (preview.context if preview is not None else None) or _tls_context()
         expected_fingerprint = schema_fingerprint(config)
         try:
-            for _ in range(count):
+            for _ in range(count - len(prefetched)):
                 futures.append(pool.submit(open_client))
+            futures.extend(prefetched)
         except RuntimeError as exc:
             raise ValueError("Could not start every submission worker. No responses were sent.") from exc
         yield pool, futures
     finally:
         closing.set()
         pool.shutdown(wait=True, cancel_futures=True)
+        for future in prefetched:
+            future.add_done_callback(_close_preview_client)
         while not opened.empty():
             opened.get_nowait().close()
 
@@ -263,7 +368,7 @@ def _run_rolling(runner, pool, clients, prepared, stopped, progress):
     return outcomes
 
 
-def run_wave(runner):
+def run_wave(runner, *, preview=None):
     session, config = runner.session, runner.config
     if session is None:
         raise ValueError("Parallel submissions require a saved response batch.")
@@ -275,7 +380,7 @@ def run_wave(runner):
     with (
         SubmissionProgress(runner.ui.console, total, already_confirmed=len(session.confirmed)) as progress,
         _interrupt_flag() as stopped,
-        _connections(config, min(count, MAX_IN_FLIGHT)) as (pool, warming),
+        _connections(config, min(count, MAX_IN_FLIGHT), preview) as (pool, warming),
     ):
         runner.validate_answers()
         try:

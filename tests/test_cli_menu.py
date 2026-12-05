@@ -198,7 +198,7 @@ def test_submission_mode_applies_to_wizard_runs_until_exit(batch_files, monkeypa
     choices = iter(["quick", "exit"])
     result = runner.invoke(cli.cli)
     assert result.exit_code == 0, result.exception
-    assert selected == [{"parallel": True}, {}, {}]
+    assert selected == [{"parallel": True, "preview": None}, {}, {}]
 
 
 def test_old_ai_jobs_are_not_listed_by_preview(tmp_path, monkeypatch):

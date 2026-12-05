@@ -13,7 +13,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -1133,12 +1133,13 @@ def _edit_batch(config, answers, path):
     return current, rows, path
 
 
-def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=False):
+def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=False, preview=None):
     try:
         with _locked_submission(config, answers, path, interactive=False if automatic else None) as remaining:
             if remaining:
                 save_config(config, DEFAULT_CONFIG_NAME)
-                finished = _run_submit(config, answers=remaining, compact=automatic)
+                options = {"preview": preview} if preview is not None else {}
+                finished = _run_submit(config, answers=remaining, compact=automatic, **options)
             else:
                 from .execution import submission_counts
 
@@ -1151,41 +1152,58 @@ def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=Fa
         _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
 
 
+def _start_submission_warmup(config, count, connections):
+    from .submission_wave import SubmissionWarmup
+
+    preview = SubmissionWarmup(config, count)
+    connections.callback(preview.close)
+    return preview
+
+
 def _manage_batch(config, answers, path, *, keep_files=False):
     _pending_preview(config, answers)
-    while True:
-        done = set(getattr(config, "_submitted_indices", []))
-        action = _next_action(len(answers) - len(done))
-        if action == "back":
-            _info(f"Answers kept: {clean_path(path).resolve()}")
-            _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
-            return
-        if action == "export":
-            from .generator import write_csv
-
-            target = _available_path("gformbot-export.csv")
+    with ExitStack() as connections:
+        preview = None
+        while True:
             done = set(getattr(config, "_submitted_indices", []))
-            try:
-                write_csv(config, [row for i, row in enumerate(answers, 1) if i not in done], target)
-            except (OSError, ValueError) as exc:
-                _info(f"Could not export responses: {exc}")
+            remaining = len(answers) - len(done)
+            if preview is None and remaining > 1 and _parallel_enabled():
+                preview = _start_submission_warmup(config, remaining, connections)
+            action = _next_action(remaining)
+            if action == "back":
+                _info(f"Answers kept: {clean_path(path).resolve()}")
+                _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
+                return
+            if action == "export":
+                from .generator import write_csv
+
+                target = _available_path("gformbot-export.csv")
+                done = set(getattr(config, "_submitted_indices", []))
+                try:
+                    write_csv(config, [row for i, row in enumerate(answers, 1) if i not in done], target)
+                except (OSError, ValueError) as exc:
+                    _info(f"Could not export responses: {exc}")
+                    continue
+                _info(f"Export saved: {target.resolve()}")
                 continue
-            _info(f"Export saved: {target.resolve()}")
-            continue
-        if action == "edit":
-            try:
-                config, answers, path = _edit_batch(config, answers, path)
-            except (OSError, ValueError) as exc:
-                _info(f"Could not review responses: {exc}")
+            if action == "edit":
+                connections.close()
+                preview = None
+                try:
+                    config, answers, path = _edit_batch(config, answers, path)
+                except (OSError, ValueError) as exc:
+                    _info(f"Could not review responses: {exc}")
+                    continue
+                _pending_preview(config, answers)
                 continue
-            _pending_preview(config, answers)
-            continue
-        try:
-            _submit_wizard_plan(config, answers, path, keep_files=keep_files)
-        except PromptBack:
-            config, answers = _load_plan(path)
-            continue
-        return
+            try:
+                _submit_wizard_plan(config, answers, path, keep_files=keep_files, preview=preview)
+            except PromptBack:
+                connections.close()
+                preview = None
+                config, answers = _load_plan(path)
+                continue
+            return
 
 
 @dataclass(frozen=True)
@@ -1210,7 +1228,7 @@ def _parallel_enabled():
     return ctx is not None and ctx.meta.get(_PARALLEL_SUBMISSION)
 
 
-def _run_submit(config, *, answers=None, compact=False):
+def _run_submit(config, *, answers=None, compact=False, preview=None):
     from .access import require_public_form
 
     require_public_form(config)
@@ -1220,7 +1238,7 @@ def _run_submit(config, *, answers=None, compact=False):
         answers = prepare_responses(config)
     runner = _runner(config, answers)
     if _parallel_enabled():
-        return runner.run(compact=compact, parallel=True)
+        return runner.run(compact=compact, parallel=True, preview=preview)
     return runner.run(compact=compact)
 
 
