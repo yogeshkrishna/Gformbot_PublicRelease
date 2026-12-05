@@ -12,7 +12,7 @@ from threading import Event, Semaphore, current_thread, main_thread
 from time import monotonic
 
 import certifi
-from urllib3.exceptions import HTTPError
+from urllib3.exceptions import ConnectTimeoutError, HTTPError, ProtocolError, ReadTimeoutError
 from urllib3.util.ssl_ import create_urllib3_context
 
 from .access import SubmissionRejectedError, SubmissionUncertainError
@@ -22,8 +22,9 @@ from .terminal import SubmissionProgress
 from .transport import Client
 
 MAX_IN_FLIGHT = 32
-_MAX_WARMING = 8
+_MAX_WARMING = 24
 _OPENING_SLOTS = Semaphore(_MAX_WARMING)
+_RETRYABLE_SETUP = (ConnectTimeoutError, ReadTimeoutError, ProtocolError, ConnectionError, TimeoutError)
 _RECEIPT_WINDOW = 0.01
 _INTERRUPT_INTERVAL = 0.25
 _ACTIVITY_STATUS = {"confirmed": "OK", "prepared": "ERROR", "uncertain": "UNCERTAIN"}
@@ -64,11 +65,17 @@ def _connections(config, count):
 
     def open_client():
         with _OPENING_SLOTS:
-            if closing.is_set():
-                raise CancelledError()
-            client = Client(config, ssl_context=context, expected_fingerprint=expected_fingerprint)
-            opened.put(client)
-            return client
+            for attempt in range(2):
+                if closing.is_set():
+                    raise CancelledError()
+                try:
+                    client = Client(config, ssl_context=context, expected_fingerprint=expected_fingerprint)
+                except _RETRYABLE_SETUP:
+                    if attempt:
+                        raise
+                else:
+                    opened.put(client)
+                    return client
 
     pool = ThreadPoolExecutor(max_workers=count, thread_name_prefix="gformbot-submit")
     futures = []

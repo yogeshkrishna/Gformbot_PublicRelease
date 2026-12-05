@@ -1,16 +1,18 @@
 """HTTP protocol and acceptance boundaries, using only in-memory responses."""
 
 import json
+import ssl
 import subprocess
 import sys
 import textwrap
 from contextlib import nullcontext
-from threading import Barrier, Event, Lock
+from threading import Barrier, Event, Lock, Semaphore
 from urllib.parse import parse_qs
 
 import pytest
 from test_inspector import URL, document, item
 from test_routing import branch_items
+from urllib3.exceptions import ReadTimeoutError
 
 from gformbot import transport
 from gformbot.access import FormAccessError, SubmissionRejectedError, SubmissionUncertainError
@@ -523,3 +525,138 @@ def test_parallel_refills_one_slot_and_holds_new_claims_after_uncertainty(monkey
         assert result.exit_code == 0, repr(result.exception) + result.output
         assert "All 5 responses submitted and confirmed." in result.output
         assert not list(tmp_path.glob("gformbot-responses*.json"))
+
+
+def test_parallel_warmup_shares_verified_tls_and_bounds_connection_opening(monkeypatch):
+    from gformbot import submission_wave
+
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    cap = submission_wave._MAX_WARMING
+    assert (cap, submission_wave.MAX_IN_FLIGHT) == (24, 32)
+    ready, release, overflow = Event(), Event(), Event()
+    active = 0
+    lock = Lock()
+    pools, options = [], []
+
+    class WarmPool(Pool):
+        def request(self, method, url, **kwargs):
+            nonlocal active
+            with lock:
+                active += 1
+                if active == cap:
+                    ready.set()
+                elif active > cap:
+                    overflow.set()
+            try:
+                assert release.wait(timeout=8)
+                return super().request(method, url, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+
+    def make_pool(**kwargs):
+        pool = WarmPool([Response(200, markup)])
+        with lock:
+            pools.append(pool)
+            options.append(kwargs)
+        return pool
+
+    monkeypatch.setattr(transport.urllib3, "PoolManager", make_pool)
+    with submission_wave._connections(config, cap + 2) as (_, futures):
+        try:
+            assert ready.wait(timeout=8)
+            assert not overflow.wait(timeout=0.25)
+        finally:
+            release.set()
+        for future in futures:
+            assert future.result().token == "fixture-token"
+    assert len(options) == len(pools) == cap + 2
+    context = options[0]["ssl_context"]
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname and context.cert_store_stats()["x509_ca"] > 0
+    assert all(o["ssl_context"] is context and "ca_certs" not in o for o in options)
+    assert all(p.cleared and [method for method, _, _ in p.calls] == ["GET"] for p in pools)
+
+
+def test_aborted_parallel_setup_does_not_open_waiting_connections(monkeypatch):
+    from gformbot import submission_wave
+
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    started, release = Event(), Event()
+    calls = []
+
+    def request(self, method, url, body=None):
+        calls.append(method)
+        started.set()
+        assert release.wait(timeout=8)
+        return 200, {}, markup
+
+    class ReleasingPool(submission_wave.ThreadPoolExecutor):
+        def shutdown(self, *args, **kwargs):
+            release.set()
+            return super().shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(submission_wave, "_OPENING_SLOTS", Semaphore(1))
+    monkeypatch.setattr(submission_wave, "ThreadPoolExecutor", ReleasingPool)
+    monkeypatch.setattr(transport.Client, "_request", request)
+    with submission_wave._connections(config, 8):
+        assert started.wait(timeout=8)
+    assert calls == ["GET"]
+
+
+@pytest.mark.parametrize(
+    "first_error", [TimeoutError("connect timed out"), ReadTimeoutError(None, URL, "read timed out")]
+)
+def test_parallel_setup_retries_one_read_but_never_repeats_post(monkeypatch, first_error):
+    from gformbot import submission_wave
+
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    calls = []
+
+    def request(self, method, url, body=None):
+        calls.append(method)
+        if calls == ["GET"]:
+            raise first_error
+        if method == "POST":
+            raise TimeoutError("submission timed out")
+        return 200, {}, markup
+
+    monkeypatch.setattr(transport.Client, "_request", request)
+    with submission_wave._connections(config, 1) as (_, (future,)):
+        client = future.result()
+        with pytest.raises(SubmissionUncertainError):
+            client.submit({1: "Exact answer"})
+    assert calls == ["GET", "GET", "POST"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_exception", "attempts"),
+    [
+        (TimeoutError("connect timed out"), TimeoutError, 2),
+        (ValueError("invalid form settings"), ValueError, 1),
+        (ssl.SSLCertVerificationError("invalid certificate"), ssl.SSLCertVerificationError, 1),
+        (403, FormAccessError, 1),
+        (429, FormAccessError, 1),
+    ],
+    ids=["persistent-timeout", "invalid-form", "invalid-certificate", "restricted", "rate-limited"],
+)
+def test_parallel_setup_stops_retrying_read_failures(monkeypatch, failure, expected_exception, attempts):
+    from gformbot import submission_wave
+
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    calls = []
+
+    def request(self, method, url, body=None):
+        calls.append(method)
+        if isinstance(failure, Exception):
+            raise failure
+        return failure, {}, ""
+
+    monkeypatch.setattr(transport.Client, "_request", request)
+    with submission_wave._connections(config, 1) as (_, (future,)), pytest.raises(expected_exception):
+        future.result()
+    assert calls == ["GET"] * attempts
