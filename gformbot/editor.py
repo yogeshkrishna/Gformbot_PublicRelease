@@ -13,6 +13,7 @@ import webbrowser
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socket import SHUT_WR
 from urllib.parse import parse_qs, urlsplit
 
 from .generator import validate_answer
@@ -20,6 +21,7 @@ from .routing import Routing
 from .validation import date_format, time_format
 
 _MAX_EDIT_BYTES = 32 * 1024 * 1024
+_REJECT_DRAIN_SECONDS = 0.25
 
 
 class EditorServer:
@@ -71,10 +73,35 @@ class EditorServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def reject(self, status, message):
+                self.close_connection = True
+                try:
+                    self.send(status, {"error": message})
+                    if self.command != "POST":
+                        return
+                    remaining = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < remaining <= _MAX_EDIT_BYTES:
+                        return
+                    # Closing with unread POST data can reset the connection on Windows.
+                    # Send the rejection first, then briefly discard only the framed body.
+                    self.connection.shutdown(SHUT_WR)
+                    deadline = time.monotonic() + _REJECT_DRAIN_SECONDS
+                    while remaining:
+                        timeout = deadline - time.monotonic()
+                        if timeout <= 0:
+                            return
+                        self.connection.settimeout(timeout)
+                        chunk = self.rfile.read1(min(remaining, 64 * 1024))
+                        if not chunk:
+                            return
+                        remaining -= len(chunk)
+                except (OSError, ValueError):
+                    return
+
             def route(self):
                 parsed = urlsplit(self.path)
                 if self.headers.get("Host") != owner.host or not parsed.path.startswith(owner.prefix):
-                    self.send(404, {"error": "Editor session not found."})
+                    self.reject(404, "Editor session not found.")
                     return None
                 owner.last_request = time.monotonic()
                 return parsed.path[len(owner.prefix) :], parse_qs(parsed.query)
@@ -139,13 +166,13 @@ class EditorServer:
                 if route is None:
                     return
                 name, _ = route
+                if (
+                    self.headers.get("Origin") != owner.origin
+                    or self.headers.get("Content-Type", "").split(";")[0] != "application/json"
+                ):
+                    self.reject(403, "Only this editor can save changes.")
+                    return
                 try:
-                    if (
-                        self.headers.get("Origin") != owner.origin
-                        or self.headers.get("Content-Type", "").split(";")[0] != "application/json"
-                    ):
-                        self.send(403, {"error": "Only this editor can save changes."})
-                        return
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= _MAX_EDIT_BYTES:
                         self.send(413, {"error": "The editor request is too large or empty."})
