@@ -414,7 +414,7 @@ def test_installed_wizard_can_send_feedback(tmp_path, sandbox):
         console.answer(DOWN * 2, r"Feedback \(Enter to cancel\)")
         console.answer("The guided menu helped.", "Send this feedback")
         assert re.search(
-            r"Feedback \(Enter to cancel\)[ \t]*\r?\n[ \t]*The guided menu helped\.",
+            r"Feedback \(Enter to cancel\)[ \t]*\r*\n[ \t]*The guided menu helped\.",
             ANSI.sub("", console.output),
         )
         console.answer("y", "Feedback sent")
