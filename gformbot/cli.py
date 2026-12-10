@@ -101,7 +101,8 @@ def _ask_text(message, default="", *, completed=False, watch_clipboard=None):
         if value is None:
             raise click.Abort()
         return value.strip() or default
-    value = input(f"{message}" + (f" [{default}]" if default else "") + ": ").strip()
+    prompt = f"{message} [{default}]" if default else message
+    value = input(prompt if prompt.endswith("\n") else f"{prompt}: ").strip()
     return value or default
 
 
@@ -2105,10 +2106,13 @@ def _more_options():
     choices = [
         _choice("doctor", "Check setup"),
         _choice("activity", "View recent activity"),
+        _choice("feedback", "Send feedback"),
         _choice("back", "Back"),
     ]
+    star_prompt = False
     while True:
-        task = _ask_select("More options", choices)
+        task = _ask_select("More options", choices, star_prompt=star_prompt)
+        star_prompt = False
         if task == "back":
             return
         if task == "doctor":
@@ -2118,6 +2122,66 @@ def _more_options():
                 _activity_summary(_read_activity(DEFAULT_LOG_NAME, 20))
             except (OSError, ValueError) as exc:
                 _info(f"Could not read recent activity: {exc}")
+        elif task == "feedback":
+            star_prompt = _send_feedback()
+
+
+def _show_feedback_wait(seconds):
+    if not seconds:
+        _info("Feedback is temporarily limited. Try again later.")
+        return
+    minutes, seconds = divmod(seconds, 60)
+    remaining = [f"{minutes} min"] if minutes else []
+    if seconds:
+        remaining.append(f"{seconds} sec")
+    _info(f"You can send feedback again in {' '.join(remaining)}.")
+
+
+def _send_feedback():
+    from uuid import uuid4
+
+    from .feedback import check_feedback, post_feedback, validate_message
+
+    try:
+        with console.status("Checking server connection...", spinner="dots", spinner_style="green"):
+            status, seconds = check_feedback()
+        if status == 429:
+            _show_feedback_wait(seconds)
+            return False
+        if status != 204:
+            _info("Could not check feedback availability. Try again later.")
+            return False
+
+        while message := _ask_text("Feedback (Enter to cancel)\n"):
+            try:
+                validate_message(message)
+                _, key = _api_settings()
+                if key is not None:
+                    key.guard(message)
+            except ValueError as exc:
+                _info(str(exc))
+                continue
+            break
+        if not message or not _ask_confirm("Send this feedback?"):
+            return False
+
+        request_id = str(uuid4())
+        while True:
+            with console.status("Sending feedback..."):
+                status, seconds = post_feedback(request_id, message)
+            if status == 204:
+                _info("Feedback sent. Thanks!")
+                return True
+            if status == 429:
+                _show_feedback_wait(seconds)
+            elif status == 0 or 500 <= status < 600:
+                if _ask_confirm("Could not confirm delivery. Retry?"):
+                    continue
+            else:
+                _info("The receiver could not accept your feedback.")
+            return False
+    except (PromptBack, EOFError, KeyboardInterrupt):
+        return False
 
 
 def _new_batch_wizard():
