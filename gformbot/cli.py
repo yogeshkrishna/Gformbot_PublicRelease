@@ -2328,8 +2328,68 @@ def _ask_api_field(message, validate, default=""):
             _info(str(exc))
 
 
-def _choose_api(current, key, vault=None):
-    from .api_options import PROVIDERS, ApiOptions, _endpoint_url, _reasoning_value, _validate_model
+def _choose_api_model(provider, models, default=""):
+    from .api_options import _validate_model
+
+    if models:
+        manual, back = object(), object()
+        recommended = next(iter(models))
+        model = _ask_select(
+            "Model",
+            [_choice(model, f"{model} (recommended)" if model == recommended else model) for model in models]
+            + [_choice(manual, "Enter a model ID manually"), _choice(back, "Back")],
+            default=recommended,
+        )
+        if model is back:
+            raise PromptBack
+        if model is not manual:
+            return model
+    return _ask_api_field(
+        "Model ID or deployment name", lambda value: _validate_model(provider, value), default
+    )
+
+
+def _choose_api_reasoning(provider, model, levels):
+    from .api_catalog import reasoning_levels
+    from .api_options import _reasoning_value
+
+    _info("Checking available reasoning levels...")
+    if levels is None:
+        levels = reasoning_levels(provider, model)
+    choice = _ask_select(
+        "Reasoning level",
+        [
+            _choice("default", "Use model default"),
+            *(_choice(level, level.capitalize()) for level in levels),
+            _choice("advanced", "Enter advanced settings"),
+            _choice("back", "Back"),
+        ],
+        default="default",
+    )
+    if choice == "back":
+        raise PromptBack
+    if choice == "default":
+        return ""
+    if choice != "advanced":
+        return choice
+
+    def validate(value):
+        level = _reasoning_value(provider, value)
+        if not isinstance(level, str):
+            return value
+        level = level.lower()
+        if level not in {"auto", "default", "none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+            raise ValueError(
+                "Enter a reasoning level such as low, medium, or high, a token budget, or JSON options."
+            )
+        return level
+
+    return _ask_api_field("Reasoning level, token budget, or API options JSON (optional)", validate)
+
+
+def _choose_api(current, key):
+    from .api_catalog import CatalogError, discover_models
+    from .api_options import PROVIDERS, ApiOptions, _endpoint_url
 
     choice = _ask_select(
         "API provider",
@@ -2340,166 +2400,74 @@ def _choose_api(current, key, vault=None):
     if choice == "back":
         return None
     existing = current if current is not None and current.provider == choice else None
-    steps = []
+    endpoint = ""
     if not PROVIDERS[choice].url:
-        steps.append(
-            lambda _: _ask_api_field(
-                "Full HTTPS API endpoint",
-                lambda value: _endpoint_url(choice, value),
-                existing.endpoint if existing else "",
-            )
+        endpoint = _ask_api_field(
+            "Full HTTPS API endpoint",
+            lambda value: _endpoint_url(choice, value),
+            existing.endpoint if existing else "",
         )
-
-    def validate_reasoning(value):
-        level = _reasoning_value(choice, value)
-        if not isinstance(level, str):
-            return value
-        level = level.lower()
-        # JSON settings still accept provider-specific values and future effort names.
-        if level not in {
-            "auto",
-            "default",
-            "none",
-            "minimal",
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max",
-        }:
-            raise ValueError(
-                "Enter a reasoning level such as low, medium, or high, a token budget, or JSON options."
-            )
-        return level
-
-    steps.extend(
-        (
-            lambda _: _ask_api_field(
-                "Model ID or deployment name",
-                lambda value: _validate_model(choice, value),
-                existing.model if existing else "",
-            ),
-            lambda _: _ask_api_field(
-                "Reasoning level, token budget, or API options JSON (optional)", validate_reasoning
-            ),
-        )
-    )
-    *endpoint, model, reasoning = prompt_steps(*steps)
-    selected = ApiOptions(choice, model, reasoning=reasoning, endpoint=endpoint[0] if endpoint else "")
-    return _select_api_key(selected, current, key, vault)
-
-
-def _select_api_key(selected, current, key, vault):
-    from .api_vault import remember_profile
-
-    destination = urlsplit(selected.url).netloc
+    destination = endpoint or PROVIDERS[choice].url
     if key is not None:
-        key.guard(unquote(selected.url))
-    if selected.provider in {"custom", "custom-responses"} and not _ask_confirm(
-        f"Send API requests and your key to {selected.url}?"
+        key.guard(unquote(destination))
+    if choice in {"custom", "custom-responses"} and not _ask_confirm(
+        f"Send API requests and your key to {destination}?"
     ):
         return None
-    previous = key if current is not None and current.credential_scope == selected.credential_scope else None
-    saved = None
-    if vault is not None:
-        try:
-            saved = vault.load(selected)
-        except ValueError as exc:
-            _info(str(exc))
-    if saved is not None:
-        choices = [_choice("use", "Use saved key")]
-        if previous is not None:
-            choices.insert(0, _choice("keep", "Keep the current session key"))
-        action = _ask_select(
-            "API key",
-            [
-                *choices,
-                _choice("new", "Enter a new key"),
-                _choice("forget", "Forget saved key"),
-                _choice("back", "Back"),
-            ],
-            default="keep" if previous is not None else "use",
-        )
-        if action == "forget":
-            _forget_api_key(selected, vault)
-            return None
-        if action == "back":
-            return None
-    else:
-        action = "new"
-    _info(f"Your key will be sent to {destination} for AI requests. Usage can incur charges.")
-    selected_key = {"use": saved, "keep": previous}.get(action)
-    if action == "new":
-        selected_key = _read_api_key(previous if saved is None else None)
+    previous = key if existing is not None and existing.endpoint == endpoint else None
+    _info(
+        f"Your key is used for this session and sent to {urlsplit(destination).netloc}. "
+        "API usage can incur charges."
+    )
+    selected_key = _read_api_key(previous)
     if selected_key is None:
         return None
-    selected_key.guard(
-        json.dumps((selected.to_dict(), selected.reasoning_value, unquote(selected.url)), ensure_ascii=False)
-    )
-    if sys.platform == "win32" and vault is None:
-        _info(
-            'To remember keys on Windows, install the optional extra with python -m pip install "gformbot[vault]".'
+    selected_key.guard(unquote(destination))
+    _info("Checking available models...")
+    try:
+        models = discover_models(choice, endpoint, selected_key)
+    except CatalogError as exc:
+        _info(str(exc))
+        if exc.status == 401:
+            return None
+        models = {}
+    try:
+        model, reasoning = prompt_steps(
+            lambda _: _choose_api_model(choice, models, existing.model if previous is not None else ""),
+            lambda answers: _choose_api_reasoning(choice, answers[0], models.get(answers[0])),
         )
-    if (
-        action == "use"
-        or vault is not None
-        and _ask_confirm("Remember this API key in Windows Credential Manager?")
-    ):
-        try:
-            if action != "use":
-                vault.save(selected, selected_key)
-            remember_profile(selected)
-        except ValueError as exc:
-            _info(str(exc))
-            _info("API setup is active for this session.")
+    except PromptBack:
+        return None
+    selected = ApiOptions(choice, model, reasoning=reasoning, endpoint=endpoint)
+    settings = json.dumps(
+        (selected.to_dict(), selected.reasoning_value, unquote(selected.url)), ensure_ascii=False
+    )
+    if key is not None:
+        key.guard(settings)
+    selected_key.guard(settings)
     return selected, selected_key
 
 
-def _forget_api_key(profile, vault):
-    from .api_vault import clear_profile
-
-    if _ask_confirm(f"Forget the saved key for {profile.spec.label}?"):
-        vault.forget(profile)
-        current, _ = _api_settings()
-        if current is not None and current.credential_scope == profile.credential_scope:
-            click.get_current_context().meta.pop(_API_SETTINGS, None)
-        clear_profile(profile)
-        _info("Saved API key removed.")
-
-
 def _check_setup():
-    from .api_vault import last_profile, open_vault
-
     ctx = click.get_current_context()
-    vault = open_vault()
     while True:
         doctor.callback()
         current, key = _api_settings()
-        saved = last_profile() if vault is not None else None
         if current is None:
-            choices = [_choice("api", "Use my own API")]
+            choices = [_choice("api", "Connect an AI provider")]
         else:
             choices = [_choice("api", "Change API settings"), _choice("guest", "Use built-in generation")]
-        if saved is not None:
-            choices.insert(0, _choice("saved", f"Use saved API ({saved.spec.label})"))
-            choices.append(_choice("forget", "Forget saved API key"))
         choices.insert(0, _choice("submission", "Submission mode"))
         try:
-            action = _ask_select("Check setup", [*choices, _choice("back", "Back")], default="back")
+            action = _ask_select("Check setup", [*choices, _choice("back", "Back")], default="submission")
             if action == "back":
                 return
             if action == "submission":
                 _submission_mode()
             elif action == "guest":
                 ctx.meta.pop(_API_SETTINGS, None)
-            elif action == "forget":
-                _forget_api_key(saved, vault)
             else:
-                selection = (
-                    _select_api_key(saved, current, key, vault)
-                    if action == "saved"
-                    else _choose_api(current, key, vault)
-                )
+                selection = _choose_api(current, key)
                 if selection is not None:
                     ctx.meta[_API_SETTINGS] = selection
         except PromptBack:
@@ -2529,6 +2497,9 @@ def doctor(check=False):
     table.add_row("API key", "Set (this session)" if key is not None else "None")
     if api is not None:
         table.add_row("AI model", Text(api.model))
+        reasoning = api.reasoning_value
+        label = "Advanced settings" if isinstance(reasoning, dict) else str(reasoning)
+        table.add_row("Reasoning", Text(label if reasoning is not None else "Model default"))
     missing = []
     for module, label, required in (
         ("urllib3", "HTTP client", True),
