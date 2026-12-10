@@ -216,7 +216,9 @@ if __name__ == "__main__":
             sleep(0.01)
         if not parent_exited.exists():
             return 503
-        parent_exited.with_suffix(".sent").write_text(str(total), encoding="utf-8")
+        staged_receipt = parent_exited.with_suffix(".writing")
+        staged_receipt.write_text(str(total), encoding="utf-8")
+        staged_receipt.replace(parent_exited.with_suffix(".sent"))
         return 204
 
 if __name__ == "__main__" and len(sys.argv) == 2:""",
