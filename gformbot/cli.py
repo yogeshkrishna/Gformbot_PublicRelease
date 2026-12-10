@@ -145,7 +145,7 @@ def _ask_confirm(message, default=False, *, completed=False, highlight_suffix=No
         console.print("Enter yes or no.")
 
 
-def _ask_select(message, choices, default=None, *, media=None):
+def _ask_select(message, choices, default=None, *, media=None, links=None):
     if _INQUIRER:
         from InquirerPy import inquirer
 
@@ -159,6 +159,8 @@ def _ask_select(message, choices, default=None, *, media=None):
             accent_choices(prompt, _START_ACCENTS)
         if media is not None and media.media and console.is_terminal and not console.legacy_windows:
             _attach_media(prompt.application, media)
+        if links and console.is_terminal and not console.legacy_windows:
+            _attach_choice_links(prompt, links)
         value = run_prompt(prompt)
         if value is None:
             raise click.Abort()
@@ -480,28 +482,24 @@ def _media_table(config, *, plain_links=False, max_items=None):
     return table
 
 
-def _attach_media(app, config):
-    """Render media inside the prompt layout so a redraw cannot swallow a key."""
-    import asyncio
-    from functools import partial
+def _open_link(link):
+    try:
+        return click.launch(link) == 0
+    except OSError:
+        return False
 
-    from prompt_toolkit.filters import Always, IsDone
-    from prompt_toolkit.formatted_text import FormattedText
-    from prompt_toolkit.layout import HSplit, Window
-    from prompt_toolkit.layout.containers import ConditionalContainer
-    from prompt_toolkit.layout.controls import FormattedTextControl
+
+def _prompt_links(app):
+    import asyncio
+
     from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 
-    colors = {"green": "#6bd8a2", "yellow": "#e6bc68", "bright_black": "#9ca8b8"}
     hovered = pressed = None
     launch_failed = False
 
     async def open_link(link):
         nonlocal launch_failed
-        try:
-            launch_failed = await asyncio.to_thread(click.launch, link) != 0
-        except OSError:
-            launch_failed = True
+        launch_failed = not await asyncio.to_thread(_open_link, link)
         app.invalidate()
 
     def on_mouse(event, key=None, link=None):
@@ -520,7 +518,69 @@ def _attach_media(app, config):
         else:
             return NotImplemented
 
+    return on_mouse, lambda: (hovered, launch_failed)
+
+
+def _attach_prompt_header(app, render):
+    from prompt_toolkit.filters import Always, IsDone
+    from prompt_toolkit.layout import HSplit, Window
+    from prompt_toolkit.layout.containers import ConditionalContainer
+    from prompt_toolkit.layout.controls import FormattedTextControl
+
+    window = Window(FormattedTextControl(render), dont_extend_height=True)
+    app.layout.container = HSplit([ConditionalContainer(window, filter=~IsDone()), app.layout.container])
+    app.renderer.mouse_support = Always()
+
+
+def _attach_choice_links(prompt, links):
+    from functools import partial
+
+    app, control = prompt.application, prompt.content_control
+    on_mouse, link_state = _prompt_links(app)
+
+    def decorate(render):
+        def render_choice(choice):
+            key = choice["value"]
+            parts = render(choice)
+            url = links.get(key)
+            handler = partial(on_mouse, key=key, link=url) if url else on_mouse
+            hovered, _ = link_state()
+            return [
+                (style + (" underline reverse" if key == hovered else " underline"), text, handler)
+                if url and text == choice["name"]
+                else (style, text, on_mouse)
+                for style, text in parts
+            ]
+
+        return render_choice
+
+    control._get_normal_text = decorate(control._get_normal_text)
+    control._get_hover_text = decorate(control._get_hover_text)
+
+    def hint():
+        _, launch_failed = link_state()
+        message = (
+            "Could not open the browser. Choose Show URLs to copy."
+            if launch_failed
+            else "Click a media link or select it with Enter."
+        )
+        return [("", message, on_mouse)]
+
+    _attach_prompt_header(app, hint)
+
+
+def _attach_media(app, config):
+    """Render media inside the prompt layout so a redraw cannot swallow a key."""
+    import asyncio
+    from functools import partial
+
+    from prompt_toolkit.formatted_text import FormattedText
+
+    colors = {"green": "#6bd8a2", "yellow": "#e6bc68", "bright_black": "#9ca8b8"}
+    on_mouse, link_state = _prompt_links(app)
+
     def render():
+        hovered, launch_failed = link_state()
         size = app.output.get_size()
         limit = max(0, size.rows - 13)
         if not limit:
@@ -543,7 +603,7 @@ def _attach_media(app, config):
         hint = (
             "Could not open the browser. Choose Show media links for direct URLs."
             if launch_failed
-            else "Click a link to open it, or choose Show media links for direct URLs."
+            else "Click Open image or Open video, or choose Show media links for the full list."
         )
         fragments.append(("", hint + "\n", on_mouse))
         return FormattedText(fragments)
@@ -559,10 +619,37 @@ def _attach_media(app, config):
                 app.invalidate()
             previous = current
 
-    window = Window(FormattedTextControl(render), dont_extend_height=True)
-    app.layout.container = HSplit([ConditionalContainer(window, filter=~IsDone()), app.layout.container])
-    app.renderer.mouse_support = Always()
+    _attach_prompt_header(app, render)
     app.pre_run_callables.append(lambda: app.create_background_task(refresh()))
+
+
+def _show_media_links(config):
+    while True:
+        links, loading = _media_status(config)
+        choices = [
+            _choice(
+                asset["key"], f"Open {asset['kind']} · {asset['caption'] or 'Section ' + str(asset['page'])}"
+            )
+            for asset in config.media
+            if asset["key"] in links
+        ]
+        if loading:
+            choices.append(_choice("refresh", "Refresh links"))
+        elif not links:
+            _info("No media links are available for this form.")
+            return
+        choices.extend([_choice("copy", "Show URLs to copy"), _choice("back", "Back")])
+        try:
+            task = _ask_select("Media links", choices, default="back", links=links)
+        except PromptBack:
+            return
+        if task == "back":
+            return
+        if task == "copy":
+            console.print(_media_table(config, plain_links=True))
+            return
+        if task in links and not _open_link(links[task]):
+            _info("Could not open the browser. Choose Show URLs to copy.")
 
 
 def _run_inspect(url, *, display=True):
@@ -1970,7 +2057,7 @@ def _form_choices(config):
             options["media"] = config
         source = _ask_select("Where should the answers come from?", choices, default="generate", **options)
         if source == "media":
-            console.print(_media_table(config, plain_links=True))
+            _show_media_links(config)
             continue
         if source == "inspect":
             _show_form(config)
