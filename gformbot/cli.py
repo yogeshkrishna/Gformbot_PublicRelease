@@ -55,8 +55,8 @@ _CONTINUE_BATCHES = "Continue batches"
 _MEDIA_LINKS = "Show media links"
 _API_SETTINGS = "gformbot.api_settings"
 _PARALLEL_SUBMISSION = "gformbot.parallel_submission"
-_SERIAL_MODE = "One at a time"
-_PARALLEL_MODE = "Parallel (experimental)"
+_SERIAL_MODE = "One at a time (safest, submits in order)"
+_PARALLEL_MODE = "Parallel (experimental, responses can arrive out of order)"
 _START_ACCENTS = {"quick": "#d3a6ff", "new": "#6bd8a2"}
 
 
@@ -1273,9 +1273,26 @@ def _runner(config, answers):
     return Runner(config, answers, _run_ui(), getattr(config, "_session", None))
 
 
+def _submission_mode_path():
+    from .previews import index_path
+
+    return index_path().with_name("submission-mode.json")
+
+
+def _saved_parallel_mode():
+    try:
+        return json.loads(_submission_mode_path().read_text(encoding="utf-8")) == {"mode": "parallel"}
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def _parallel_enabled():
     ctx = click.get_current_context(silent=True)
-    return ctx is not None and ctx.meta.get(_PARALLEL_SUBMISSION)
+    if ctx is not None and _PARALLEL_SUBMISSION in ctx.meta:
+        return ctx.meta[_PARALLEL_SUBMISSION]
+    return _saved_parallel_mode()
 
 
 def _run_submit(config, *, answers=None, compact=False, preview=None):
@@ -1687,13 +1704,6 @@ def _quick_submit():
 
 
 def _submission_mode():
-    from .submission_wave import MAX_IN_FLIGHT
-
-    ctx = click.get_current_context()
-    _info(
-        f"This setting applies until you exit. Parallel keeps up to {MAX_IN_FLIGHT} responses in flight. "
-        "Responses can arrive out of order."
-    )
     try:
         choice = _ask_select(
             "Submission mode",
@@ -1702,12 +1712,21 @@ def _submission_mode():
                 _choice("parallel", _PARALLEL_MODE),
                 _choice("back", "Back"),
             ],
-            default="parallel" if ctx.meta.get(_PARALLEL_SUBMISSION) else "serial",
+            default="parallel" if _parallel_enabled() else "serial",
         )
     except PromptBack:
         return
     if choice != "back":
-        ctx.meta[_PARALLEL_SUBMISSION] = choice == "parallel"
+        from .locking import file_lock
+        from .state import atomic_json
+
+        path = _submission_mode_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with file_lock(path, timeout=5):
+                atomic_json(path, {"mode": choice}, compact=True)
+        except OSError as exc:
+            raise ValueError(f"Could not save submission mode: {exc.strerror or exc}") from None
         _info(
             "Parallel submission selected." if choice == "parallel" else "One-at-a-time submission selected."
         )
@@ -1988,9 +2007,17 @@ def _command_answers(
 @cli.command()
 @click.argument("url")
 @_response_options
-@click.option("--parallel", is_flag=True, help="Submit responses in parallel for this run (experimental).")
-def generate(url, count, message, like, data, date_order=None, quality=None, parallel=False):
+@click.option(
+    "--parallel/--serial",
+    default=None,
+    help="Send several at a time or go one by one. Applies to this run.",
+)
+def generate(
+    url, count, message, like, data, date_order=None, quality=None, parallel=None
+):
     """Generate answers and submit them automatically over HTTP."""
+    ctx = click.get_current_context()
+    ctx.meta[_PARALLEL_SUBMISSION] = _saved_parallel_mode() if parallel is None else parallel
     config, answers, path, owned = _command_answers(
         url,
         count,
@@ -2000,12 +2027,10 @@ def generate(url, count, message, like, data, date_order=None, quality=None, par
         date_order,
         quality=quality,
     )
-    if parallel:
-        click.get_current_context().meta[_PARALLEL_SUBMISSION] = True
     with _locked_submission(config, answers, path, interactive=False) as remaining:
         finished = _run_submit(config, answers=remaining, compact=True)
         _finish_plan(path, config._plan_digest, keep_files=not owned or finished is False)
-    if parallel and finished is False:
+    if _parallel_enabled() and finished is False:
         raise click.ClickException(f"Some responses need attention. Open {_CONTINUE_BATCHES} from Start.")
 
 
@@ -2341,10 +2366,7 @@ def doctor(check=False):
     table.add_column("Result")
     table.add_row("Python", sys.version.split()[0])
     table.add_row("Execution", "Direct HTTP")
-    ctx = click.get_current_context(silent=True)
-    table.add_row(
-        "Submission mode", _PARALLEL_MODE if ctx and ctx.meta.get(_PARALLEL_SUBMISSION) else _SERIAL_MODE
-    )
+    table.add_row("Submission mode", _PARALLEL_MODE if _parallel_enabled() else _SERIAL_MODE)
     api, key = _api_settings()
     table.add_row("AI provider", api.spec.label if api is not None else "ChatGPT guest")
     table.add_row("API key", "Set (this session)" if key is not None else "None")

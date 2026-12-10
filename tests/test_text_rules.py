@@ -176,7 +176,7 @@ def test_public_commands_enforce_supplied_rules(tmp_path, monkeypatch, rule, goo
     monkeypatch.chdir(tmp_path)
     c = config(rule)
     monkeypatch.setattr(cli, "_run_inspect", lambda *a, **kw: c)
-    monkeypatch.setattr(cli, "_run_submit", lambda config, **kw: False)
+    monkeypatch.setattr(cli, "_run_submit", lambda config, **kw: True)
     csv = tmp_path / "data.csv"
     csv.write_text("Q1\n" + good + "\n", encoding="utf-8")
     runner = CliRunner()
