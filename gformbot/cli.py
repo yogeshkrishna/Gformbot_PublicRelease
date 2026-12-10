@@ -2199,11 +2199,46 @@ def _form_choices(config):
         return
 
 
-@click.group(invoke_without_command=True)
+class _HelpGroup(click.Group):
+    def format_help(self, ctx, formatter):
+        title = "Hey, need a hand?"
+        if not os.environ.get("NO_COLOR"):
+            title = click.style(title, fg="bright_cyan", bold=True)
+        formatter.write(title + "\n")
+        self.format_help_text(ctx, formatter)
+        self.format_epilog(ctx, formatter)
+        formatter.write_paragraph()
+        self.format_usage(ctx, formatter)
+        self.format_options(ctx, formatter)
+
+
+@click.group(
+    cls=_HelpGroup,
+    invoke_without_command=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
+    epilog=(
+        "Want to skip the menu? Send AI-generated answers or use your own CSV with one command.\n\n"
+        "\b\n"
+        '  gformbot generate "FORM_URL" -n 3\n'
+        '  gformbot generate "FORM_URL" --data answers.csv\n'
+        "\n"
+        "Replace FORM_URL with your link. Add --help after any command for more help."
+    ),
+)
 @click.version_option(__version__, prog_name="gformbot")
 @click.pass_context
 def cli(ctx):
-    """Prepare and submit Google Forms. No arguments starts the wizard."""
+    """Type gformbot and I'll help you make sample responses.
+    Have a public Google Form link ready for a form you're allowed to submit to.
+
+    Want to see the questions and review first? Pick Start a new form.
+
+    In a hurry? Pick Quick submit. I'll write and send the answers.
+
+    Interrupted? Continue batches picks up your saved work.
+
+    To see your current settings, choose Check setup under More options.
+    """
     if ctx.invoked_subcommand is None:
         token = wizard_navigation.set(True)
         try:
@@ -2218,29 +2253,31 @@ def _response_options(function):
         click.option(
             "--date-order",
             type=click.Choice(["mdy", "dmy"]),
-            help="CSV dates: month/day/year or day/month/year.",
+            help="Tell me how to read your CSV dates: month first (mdy) or day first (dmy).",
         ),
         click.option(
             "-n",
             "--count",
             type=click.IntRange(1, 500),
-            help="Number of responses; uses saved settings or 1.",
+            help="How many responses? Skip this to use the saved count or start with 1.",
         ),
-        click.option("-m", "--message", default="", help="Extra instructions for AI answers."),
+        click.option(
+            "-m", "--message", default="", help="Tell the AI what your answers should sound like or include."
+        ),
         click.option(
             "--like",
             type=click.Path(exists=True, dir_okay=False),
-            help="Use a CSV as a guide for AI answers.",
+            help="Give the AI a CSV to use as an example.",
         ),
         click.option(
             "--data",
             type=click.Path(exists=True, dir_okay=False),
-            help="Use complete CSV rows or saved response JSON instead of AI.",
+            help="Bring your own answers in a CSV or a saved JSON plan.",
         ),
         click.option(
             "--quality",
             type=click.Path(exists=True, dir_okay=False),
-            help="JSON policy for exact fields, context, contact values and review.",
+            help="Use a JSON file to set your rules for answers and review.",
         ),
     ]
     for option in reversed(options):
@@ -2356,7 +2393,12 @@ def _command_answers(
 def generate(
     url, count, message, like, data, date_order=None, quality=None, parallel=None, log_answers=False
 ):
-    """Generate answers and submit them automatically over HTTP."""
+    """Make and send a batch.
+
+    Ready to submit? Give me your public form link and use -n to say how many
+    responses you want. Already have the answers? Use --data with your CSV or
+    saved JSON plan. I'll send them straight to your form.
+    """
     ctx = click.get_current_context()
     ctx.meta[_PARALLEL_SUBMISSION] = _saved_parallel_mode() if parallel is None else parallel
     ctx.meta[_LOG_ANSWERS] = log_answers
@@ -2383,9 +2425,16 @@ def generate(
 @cli.command()
 @click.argument("url", required=False)
 @_response_options
-@click.option("--resume", type=click.Path(exists=True, dir_okay=False), help="Continue a saved AI draft.")
+@click.option("--resume", type=click.Path(exists=True, dir_okay=False), help="Pick up from a saved AI draft.")
 def prepare(url, count, message, like, data, date_order=None, resume=None, quality=None):
-    """Create and save response JSON without filling or submitting the form."""
+    """Save a batch for later.
+
+    Want to make the batch now and send it another time? I'll save it as a JSON plan.
+    When you're ready to send it, here's what to run.
+
+    \b
+    gformbot generate "FORM_URL" --data "PLAN.json"
+    """
     if resume is not None:
         if count is not None or message or like or data or date_order:
             raise ValueError(
@@ -2442,7 +2491,11 @@ def _resume_generation(url, resume, *, evidence=None):
 @cli.command()
 @click.argument("file", required=False, type=click.Path(exists=True, dir_okay=False))
 def preview(file):
-    """List unfinished saved responses and open a file in its default application."""
+    """Open a saved plan.
+
+    Give me the JSON file or pick an unfinished plan from the list. I'll open it
+    in your usual app for JSON files.
+    """
     from .previews import available
 
     if file:
@@ -2670,9 +2723,13 @@ def _check_setup():
 
 
 @cli.command()
-@click.option("--check", is_flag=True, help="Return an error if a required local prerequisite is missing.")
+@click.option("--check", is_flag=True, help="Exit with an error if a local requirement is missing.")
 def doctor(check=False):
-    """Check local prerequisites offline."""
+    """Check your setup.
+
+    Is something acting up? I'll show which AI provider and submission mode you're using,
+    and whether the required libraries and output folder are ready to use.
+    """
     import importlib.util
 
     from . import file_picker
