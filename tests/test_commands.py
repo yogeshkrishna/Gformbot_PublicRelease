@@ -736,7 +736,8 @@ def test_reset_clears_remaining_data_and_reports_failed_cleanup(commands, tmp_pa
     assert result.exit_code == 1
     output = result.output + capsys.readouterr().out
     assert "test activity index failure" in output
-    assert "api-profile.json" in output and "Reset was incomplete" in output
+    assert "api-profile.json" in "".join(output.splitlines())
+    assert "Reset was incomplete" in output
     assert blocked.exists()
     assert not path.exists() and not config.exists() and not mode.exists()
 
