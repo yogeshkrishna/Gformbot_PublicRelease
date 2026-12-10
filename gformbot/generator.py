@@ -518,7 +518,9 @@ def csv_headers(config: RunConfig) -> list[str]:
     return [f"entry.{q.entry_id}" if q.entry_id else f"Q{q.index}" for q in config.questions]
 
 
-def write_csv(config: RunConfig, answers: list[dict], path: str | Path) -> Path:
+def write_csv(
+    config: RunConfig, answers: list[dict], path: str | Path, *, created_files: list[dict] | None = None
+) -> Path:
     from .locking import file_lock
 
     target = clean_path(path)
@@ -544,6 +546,10 @@ def write_csv(config: RunConfig, answers: list[dict], path: str | Path) -> Path:
                     row = validate_answer(config, answer, routing=routes)
                     writer.writerow([csv_value(row[q.index]) for q in config.questions])
             temporary.replace(target)
+            if created_files is not None:
+                from .artifacts import describe
+
+                created_files.extend(describe((target,), target.parent))
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

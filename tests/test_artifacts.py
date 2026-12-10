@@ -6,7 +6,7 @@ from gformbot.artifacts import cleanup, describe, digest
 from gformbot.state import Journal, batch_id
 
 
-def plan(tmp_path, *, managed=True, source=None):
+def plan(tmp_path, *, managed=True, source=None, recorded=True):
     csv = tmp_path / "generated.csv"
     csv.write_text("Q1\nSynthetic\n")
     path = tmp_path / "plan.json"
@@ -14,6 +14,7 @@ def plan(tmp_path, *, managed=True, source=None):
         "kind": "gformbot-run",
         "schema_version": 1,
         "cleanup_on_success": managed,
+        "owner_path": str(path.resolve()),
         "source": "prepared",
         "config": {"pool_file": str(source) if source else None},
         "temporary_files": describe([csv], tmp_path),
@@ -21,7 +22,10 @@ def plan(tmp_path, *, managed=True, source=None):
         "submitted_indices": [1],
     }
     path.write_text(json.dumps(payload))
-    Journal(batch_id(payload)).set(1, "confirmed")
+    journal = Journal(batch_id(payload))
+    if recorded:
+        journal.record_plan_files(path.resolve(), describe([csv], tmp_path))
+    journal.set(1, "confirmed")
     return path, csv, digest(path)
 
 
@@ -77,6 +81,33 @@ def test_success_removes_only_owned_outputs(tmp_path):
     assert journal.path.exists() and journal.states() == {1: "confirmed"}
 
 
+def test_completed_old_plan_keeps_csv_without_local_ownership(tmp_path):
+    path, csv, before = plan(tmp_path, recorded=False)
+    assert cleanup(path, before) == ([], [path])
+    assert path.is_file() and csv.is_file()
+
+
+def test_cleanup_ignores_new_companion_claims_in_a_recorded_plan(tmp_path):
+    path, csv, _ = plan(tmp_path)
+    other = tmp_path / "user.csv"
+    other.write_text("Keep this")
+    payload = json.loads(path.read_bytes())
+    payload["temporary_files"] = describe([other], tmp_path)
+    path.write_text(json.dumps(payload))
+    removed, preserved = cleanup(path, digest(path))
+    assert set(removed) == {path, csv} and not preserved
+    assert other.read_text() == "Keep this"
+
+
+def test_cleanup_preserves_replacement_with_identical_bytes(tmp_path):
+    path, csv, before = plan(tmp_path)
+    replacement = tmp_path / "replacement.csv"
+    replacement.write_bytes(csv.read_bytes())
+    replacement.replace(csv)
+    assert cleanup(path, before) == ([], [csv, path])
+    assert path.is_file() and csv.is_file()
+
+
 @pytest.mark.parametrize("changed", ["plan", "csv"])
 def test_modified_files_preserved(tmp_path, changed):
     path, csv, before = plan(tmp_path)
@@ -101,6 +132,19 @@ def test_explicit_export_is_preserved(tmp_path):
     assert path.exists() and csv.exists()
 
 
+@pytest.mark.parametrize("copied", [False, True])
+def test_completion_keeps_files_without_matching_ownership(tmp_path, copied):
+    path, csv, _ = plan(tmp_path)
+    payload = json.loads(path.read_bytes())
+    if copied:
+        path = path.with_name("copy.json")
+    else:
+        payload.pop("owner_path")
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert cleanup(path, digest(path)) == ([], [])
+    assert path.exists() and csv.exists()
+
+
 def test_input_csv_is_never_removed_even_if_manifest_claims_it(tmp_path):
     path, csv, before = plan(tmp_path, source=tmp_path / "generated.csv")
     removed, preserved = cleanup(path, before)
@@ -110,7 +154,7 @@ def test_input_csv_is_never_removed_even_if_manifest_claims_it(tmp_path):
 
 @pytest.mark.parametrize("name", ["../outside.csv", "..\\outside.csv", "plan.json", ""])
 def test_invalid_manifest_path_preserves_files(tmp_path, name):
-    path, csv, before = plan(tmp_path)
+    path, csv, _ = plan(tmp_path, recorded=False)
     payload = json.loads(path.read_text())
     payload["temporary_files"][0]["name"] = name
     path.write_text(json.dumps(payload))

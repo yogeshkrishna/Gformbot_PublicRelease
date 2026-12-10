@@ -894,7 +894,14 @@ def _save_plan(
         raise ValueError(f"Output already exists: {target}. Choose a different filename.")
     if config.pool_file and target.resolve() == clean_path(config.pool_file).resolve():
         raise ValueError("A plan cannot overwrite the source CSV.")
-    from .artifacts import describe, digest
+    from .artifacts import describe, digest, is_temporary_plan
+
+    if artifacts is not None:
+        files = describe(artifacts, target.parent)
+    else:
+        directory, files = getattr(config, "_generated_artifacts", (target.parent.resolve(), []))
+        if directory != target.parent.resolve():
+            raise ValueError("Generated CSV and response plan must share an output directory.")
 
     draft = getattr(config, "_generation_draft", None)
     payload = {
@@ -913,13 +920,10 @@ def _save_plan(
         ),
         "responses": answers,
         "cleanup_on_success": cleanup_on_success,
-        "temporary_files": describe(
-            artifacts if artifacts is not None else getattr(config, "_generated_artifacts", []), target.parent
-        ),
     }
     target.parent.mkdir(parents=True, exist_ok=True)
     from .locking import file_lock
-    from .state import atomic_json
+    from .state import Journal, atomic_json, batch_id
 
     while True:
         with file_lock(target, timeout=5):
@@ -928,20 +932,33 @@ def _save_plan(
                     raise ValueError(f"Output already exists: {target}. Choose a different filename.")
                 target = _available_path("gformbot-responses.json")
                 continue
+            owner = target.resolve()
+            payload["owner_path"] = str(owner)
             atomic_json(target, payload)
             config._plan_digest = digest(target)
+            if is_temporary_plan(owner, payload):
+                try:
+                    Journal(batch_id(payload)).record_plan_files(owner, files)
+                except ValueError as exc:
+                    _info(f"{exc}. Saved response files will be kept.")
+            config.__dict__.pop("_generated_artifacts", None)
+            if not _remember_plan(target):
+                config._generation_draft = None
             break
+    _finish_generation_draft(config)
+    _info(f"Answers saved: {target.resolve()}")
+    return target
+
+
+def _remember_plan(path):
     from .previews import remember
 
     try:
-        remember(target)
+        remember(path)
     except OSError as exc:
-        _info(f"Answers saved, but could not remember their location: {exc}. Use the saved file with --data.")
-        config._generation_draft = None
-    else:
-        _finish_generation_draft(config)
-    _info(f"Answers saved: {target.resolve()}")
-    return target
+        _info(f"Could not add this plan to Continue batches: {exc}. Use the saved file with --data.")
+        return False
+    return True
 
 
 def _finish_plan(path, expected_digest, keep_files=False):
@@ -954,7 +971,10 @@ def _finish_plan(path, expected_digest, keep_files=False):
     if removed:
         _info("Removed completed response files: " + ", ".join(p.name for p in removed))
     if preserved:
-        _info("Kept changed or inaccessible response files: " + ", ".join(str(p) for p in preserved))
+        _info(
+            "Kept changed, inaccessible, or unverified response files: "
+            + ", ".join(str(p) for p in preserved)
+        )
 
 
 def _next_action(count):
@@ -1350,34 +1370,38 @@ class SavedDraft:
 
 
 def _saved_batches():
-    from .previews import candidates
-    from .state import batch_id
+    from .artifacts import is_temporary_plan
+    from .previews import _remembered, candidates
 
     matches, unreadable = [], 0
     plan_ids = set()
-    for path, known in candidates().items():
+    remembered = set(_remembered())
+    for path, known in candidates(remembered=remembered).items():
         try:
-            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+            snapshot = path.read_bytes()
+            payload = json.loads(snapshot.decode("utf-8-sig"))
         except (OSError, ValueError, RecursionError):
             unreadable += known
             continue
+        if not isinstance(payload, dict) or payload.get("kind") != "gformbot-run":
+            continue
+        if path not in remembered and not is_temporary_plan(path, payload):
+            continue
         try:
-            if not isinstance(payload, dict) or payload.get("kind") != "gformbot-run":
-                continue
-            saved, answers = _load_plan(path)
-            plan_ids.add(batch_id(payload))
+            saved, answers, identity = _validate_plan_snapshot(snapshot, payload)
+            plan_ids.add(identity)
             if len(saved._submitted_indices) == saved.count:
                 continue
             created = datetime.fromisoformat(payload["created_at"]).timestamp()
             matches.append((created, SavedPreview(path, saved, answers)))
-        except (ValueError, OSError, KeyError, TypeError, OverflowError):
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError):
             unreadable += 1
     from .ai_draft import Draft, saved_paths
 
     for path in saved_paths():
         try:
             draft = Draft.read(path)
-            if draft.identity not in plan_ids:
+            if draft.owns_path and draft.identity not in plan_ids:
                 matches.append((draft.created_at.timestamp(), SavedDraft(draft.path, draft.progress_label())))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
             unreadable += 1
@@ -1397,15 +1421,32 @@ def _batch_label(batch, created):
 def _select_saved_preview():
     while True:
         matches, unreadable = _saved_batches()
-        _info("Newest first by creation time. Confirmed submissions are skipped.")
+        if matches:
+            _info("Newest first. Confirmed submissions are skipped.")
+        else:
+            _info("No unfinished response batches.")
         if unreadable:
             _info(f"Skipped {unreadable} unreadable saved file(s).")
         choices = [_choice(batch, _batch_label(batch, created)) for created, batch in matches]
-        if not choices:
-            _info("No unfinished response batches found.")
-        choices += [_choice("refresh", "Refresh batches"), _choice("back", "Back")]
-        selected = _ask_select(_CONTINUE_BATCHES, choices)
+        choices += [
+            _choice("clear", "Clear saved batches"),
+            _choice("refresh", "Refresh batches"),
+            _choice("back", "Back"),
+        ]
+        selected = _ask_select(_CONTINUE_BATCHES, choices, default=None if matches else "back")
         if selected == "refresh":
+            continue
+        if selected == "clear":
+            if _ask_confirm("Permanently delete the listed batch files, temporary files, and AI drafts?"):
+                displayed = {
+                    batch.path: batch.config._plan_digest
+                    for _, batch in matches
+                    if isinstance(batch, SavedPreview)
+                }
+                try:
+                    _clear_saved_batches(displayed=displayed)
+                except (OSError, ValueError) as exc:
+                    _info(f"Could not finish clearing saved batches: {exc}")
             continue
         if selected == "back":
             return None
@@ -1421,6 +1462,24 @@ def _select_saved_preview():
             _info(str(exc))
 
 
+def _clear_saved_batches(*, displayed=None):
+    from .local_cleanup import clear_batches
+
+    removed, skipped, forgotten = clear_batches(displayed=displayed)
+    if removed:
+        files = "file" if removed == 1 else "files"
+        _info(f"Deleted {removed} saved {files}.")
+    if forgotten:
+        plans = "plan" if forgotten == 1 else "plans"
+        files = "File" if forgotten == 1 else "Files"
+        _info(f"Removed {forgotten} saved {plans} from this list. {files} kept on disk.")
+    if skipped:
+        _info(f"Kept {skipped} file(s) that were unreadable, changed, or in use.")
+    if not (removed or skipped or forgotten):
+        _info("Nothing to clear.")
+    return skipped
+
+
 def _prepare_ai_answers(config, reference, instructions, *, save_csv=False, review_progress=None):
     options = {"review_progress": review_progress} if review_progress is not None else {}
     answers = _generate(config, reference, instructions, **options)
@@ -1428,8 +1487,9 @@ def _prepare_ai_answers(config, reference, instructions, *, save_csv=False, revi
         from .generator import write_csv
 
         output = _available_path("gformbot-generated.csv")
-        write_csv(config, answers, output)
-        config._generated_artifacts = [output]
+        files = []
+        write_csv(config, answers, output, created_files=files)
+        config._generated_artifacts = (output.parent.resolve(), files)
         _info(f"CSV saved: {output.resolve()}")
     return answers
 
@@ -1439,6 +1499,7 @@ def _prepare_source(config, source):
 
     require_public_form(config)
     config._quality_warnings = []
+    config.__dict__.pop("_generated_artifacts", None)
     if source in {"fresh", "reference"}:
         steps = [lambda _: _reference_prompt(config, required=True)] if source == "reference" else []
         *reference, instructions = prompt_steps(
@@ -2038,6 +2099,8 @@ def generate(
         quality=quality,
     )
     with _locked_submission(config, answers, path, interactive=False) as remaining:
+        if not owned:
+            _remember_plan(path)
         finished = _run_submit(config, answers=remaining, compact=True)
         _finish_plan(path, config._plan_digest, keep_files=not owned or finished is False)
     if _parallel_enabled() and finished is False:
@@ -2407,13 +2470,29 @@ def doctor(check=False):
 
 @cli.command("config")
 @click.argument("config_path", default=DEFAULT_CONFIG_NAME)
-@click.option("--show", is_flag=True)
-@click.option("--edit", is_flag=True)
-def config_cmd(config_path, show, edit):
-    """View or edit a saved form configuration."""
+@click.option("--show", is_flag=True, help="See the current form settings. This is also the default.")
+@click.option("--edit", is_flag=True, help="Open the settings file so you can edit it.")
+@click.option("--reset", "reset_settings", is_flag=True, help="Clear your saved form settings.")
+@click.option("--yes", is_flag=True, help="Use with --reset to skip the confirmation.")
+def config_cmd(config_path, show, edit, reset_settings, yes):
+    """See your form settings.
+
+    Run this on its own to read your settings. Use --edit to change them or --reset
+    to clear them.
+    """
     if show and edit:
         raise click.UsageError("Choose either --show or --edit.")
+    if reset_settings and (show or edit):
+        raise click.UsageError("Use --reset by itself.")
+    if yes and not reset_settings:
+        raise click.UsageError("--yes requires --reset.")
     path = clean_path(config_path)
+    if reset_settings:
+        from .local_cleanup import reset_config
+
+        if yes or click.confirm(f"Remove saved form settings at {path.absolute()}?"):
+            _info("Form settings reset." if reset_config(path) else "No saved form settings to reset.")
+        return
     if not path.is_file():
         raise ValueError(
             f"Config not found: {path}. Run gformbot prepare URL or create responses in the wizard first."
@@ -2572,6 +2651,56 @@ def log(log_path, last, followups, details, clear, yes):
             _activity_details(row)
     else:
         _activity_summary(rows)
+
+
+@cli.command()
+@click.option("--yes", is_flag=True, help="Reset your local data without asking you to confirm.")
+def reset(yes):
+    """Start fresh.
+
+    I'll ask before clearing your local activity, managed saved batches and preferences.
+    Submission recovery records stay so GFormBot can recognize answers it already sent.
+    """
+    from .local_cleanup import reset_config, reset_preferences
+    from .logger import clear_all_activity
+
+    if not yes and not click.confirm(
+        "Clear local activity, managed saved batches, and preferences? Submission recovery records are kept."
+    ):
+        return
+    path = Path(DEFAULT_CONFIG_NAME)
+    log_paths = [DEFAULT_LOG_NAME]
+    try:
+        if path.is_file() and (configured_log := load_config(path).log_file):
+            log_paths.append(configured_log)
+    except (OSError, ValueError):
+        pass
+    incomplete = False
+    try:
+        _, kept_logs = clear_all_activity(*log_paths)
+    except (OSError, ValueError) as exc:
+        incomplete = True
+        _info(f"Could not clear activity: {exc}")
+    else:
+        incomplete = bool(kept_logs)
+        for log_path in kept_logs:
+            _info(f"Could not clear activity file: {log_path}")
+    try:
+        incomplete |= bool(_clear_saved_batches())
+    except (OSError, ValueError) as exc:
+        incomplete = True
+        _info(f"Could not clear saved batches: {exc}")
+    try:
+        reset_config(path)
+    except (OSError, ValueError) as exc:
+        incomplete = True
+        _info(f"Could not reset form settings: {exc}")
+    _, kept_preferences = reset_preferences()
+    for preference in kept_preferences:
+        _info(f"Could not reset preference: {preference}")
+    if incomplete or kept_preferences:
+        raise click.ClickException("Reset was incomplete. Submission recovery records kept.")
+    _info("Local data cleared and default settings restored. Submission recovery records kept.")
 
 
 def main():

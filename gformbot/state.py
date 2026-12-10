@@ -80,6 +80,14 @@ class Journal:
             connection.execute("CREATE TABLE IF NOT EXISTS activity_logs (path TEXT PRIMARY KEY)")
             yield connection
 
+    @contextmanager
+    def _plan_storage(self):
+        with self._database() as connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS owned_plans (path TEXT PRIMARY KEY, batch TEXT NOT NULL, files TEXT NOT NULL)"
+            )
+            yield connection
+
     def states(self) -> dict[int, str]:
         if not self.path.exists():
             return {}
@@ -92,6 +100,40 @@ class Journal:
                 )
         except (sqlite3.Error, OSError) as exc:
             raise ValueError(f"Cannot read submission journal {self.path}: {exc}") from exc
+
+    def record_plan_files(self, path: Path, files: list[dict]) -> None:
+        """Record outputs at creation. Remembering or importing a plan never grants ownership."""
+        try:
+            with self._plan_storage() as connection:
+                connection.execute(
+                    "INSERT INTO owned_plans (path, batch, files) VALUES (?, ?, ?) "
+                    "ON CONFLICT(path) DO UPDATE SET batch=excluded.batch, files=excluded.files",
+                    (str(path), self.identity, json.dumps(files)),
+                )
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot record saved batch files: {exc}") from exc
+
+    def plan_files(self, path: Path) -> list[dict] | None:
+        if not self.path.is_file():
+            return None
+        try:
+            with self._plan_storage() as connection:
+                record = connection.execute(
+                    "SELECT files FROM owned_plans WHERE path=? AND batch=?", (str(path), self.identity)
+                ).fetchone()
+            return json.loads(record[0]) if record else None
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot check saved batch files: {exc}") from exc
+
+    def forget_plan_files(self, path: Path) -> None:
+        try:
+            with self._plan_storage() as connection:
+                connection.execute(
+                    "DELETE FROM owned_plans WHERE path=? AND batch=?", (str(path), self.identity)
+                )
+        except (sqlite3.Error, OSError):
+            # The files are already gone. A leftover record is scoped to this path and batch.
+            pass
 
     def record_followups(self, response, observations, log_path, title):
         from .config import clean_path
@@ -341,7 +383,7 @@ class Session:
                 "The saved preview changed while you were reviewing it. Reopen it before running."
             )
         payload = json.loads(snapshot.decode("utf-8-sig"))
-        lock_path = previews.index_path().with_name("submission-locks") / batch_id(payload)
+        lock_path = previews.submission_lock_path(batch_id(payload))
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with ExitStack() as stack:
             try:
