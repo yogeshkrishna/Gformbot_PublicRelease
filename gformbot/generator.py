@@ -537,8 +537,11 @@ def write_csv(config: RunConfig, answers: list[dict], path: str | Path) -> Path:
                 temporary = Path(handle.name)
                 writer = csv.writer(handle)
                 writer.writerow(headers)
+                routes = None
                 for answer in answers:
-                    row = validate_answer(config, answer)
+                    if routes is None:
+                        routes = Routing(config)
+                    row = validate_answer(config, answer, routing=routes)
                     writer.writerow([csv_value(row[q.index]) for q in config.questions])
             temporary.replace(target)
     finally:
