@@ -57,6 +57,7 @@ _MEDIA_LINKS = "Show media links"
 _API_SETTINGS = "gformbot.api_settings"
 _PARALLEL_SUBMISSION = "gformbot.parallel_submission"
 _LOG_ANSWERS = "gformbot.log_answers"
+_UPDATE_CHECK = "gformbot.update_check"
 _STAR_PROMPT = "gformbot.star_prompt"
 _REPO_URL = "https://github.com/yogeshkrishna/Gformbot_PublicRelease"
 _STAR_MESSAGE = "| Make sure to star my repo and support me if you found it helpful!"
@@ -161,8 +162,12 @@ def _ask_select(message, choices, default=None, *, media=None, star_prompt=False
             default=default,
             pointer=">",
         )
-        if message == "Start" and not console.no_color:
-            accent_choices(prompt, _START_ACCENTS)
+        if message == "Start":
+            if not console.no_color:
+                accent_choices(prompt, _START_ACCENTS)
+            ctx = click.get_current_context(silent=True)
+            if ctx is not None and _UPDATE_CHECK in ctx.meta:
+                _attach_update_notice(prompt.application, ctx.meta)
         if media is not None and media.media and console.is_terminal and not console.legacy_windows:
             _attach_media(prompt.application, media)
         if links and console.is_terminal and not console.legacy_windows:
@@ -568,6 +573,43 @@ def _attach_prompt_header(app, render):
     window = Window(FormattedTextControl(render), dont_extend_height=True)
     app.layout.container = HSplit([ConditionalContainer(window, filter=~IsDone()), app.layout.container])
     app.renderer.mouse_support = Always()
+
+
+def _attach_update_notice(app, meta):
+    from asyncio import shield, wrap_future
+
+    from prompt_toolkit.filters import Condition, IsDone
+    from prompt_toolkit.layout import ConditionalContainer, HSplit, Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+
+    from .updates import upgrade_command
+
+    check = meta[_UPDATE_CHECK]
+    accent = "" if console.no_color else "fg:ansibrightblue"
+
+    def ready():
+        return check.done() and check.result() is not None
+
+    def render():
+        meta.pop(_UPDATE_CHECK, None)
+        return [
+            (accent, "[notice]"),
+            ("", f" A new release of GFormBot is available: {__version__} -> {check.result()}\n"),
+            (accent, "[notice]"),
+            ("", f" To update, run: {upgrade_command()}"),
+        ]
+
+    async def refresh():
+        await shield(wrap_future(check))
+        if not ready():
+            meta.pop(_UPDATE_CHECK, None)
+        app.invalidate()
+
+    notice = Window(FormattedTextControl(render), dont_extend_height=True, wrap_lines=True)
+    app.layout.container = HSplit(
+        [ConditionalContainer(notice, filter=Condition(ready) & ~IsDone()), app.layout.container]
+    )
+    app.pre_run_callables.append(lambda: app.create_background_task(refresh()))
 
 
 def _attach_choice_links(prompt, links):
@@ -2310,6 +2352,10 @@ def cli(ctx):
     if ctx.invoked_subcommand is None:
         from .usage_reporting import schedule
 
+        if _INQUIRER:
+            from .updates import start_check
+
+            ctx.meta[_UPDATE_CHECK] = start_check()
         schedule()
         token = wizard_navigation.set(True)
         try:
