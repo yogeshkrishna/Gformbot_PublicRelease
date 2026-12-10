@@ -1,6 +1,5 @@
 import io
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,7 +8,7 @@ import pytest
 from click.testing import CliRunner
 from rich.console import Console
 
-from gformbot import ai, cli, generator, inspector, logger, transport
+from gformbot import ai, cli, file_picker, generator, inspector, logger, transport
 from gformbot.access import SubmissionUncertainError
 from gformbot.config import QuestionConfig, RunConfig, save_config
 
@@ -41,56 +40,59 @@ def test_plain_menu_reprompts_for_zero_and_invalid_input(monkeypatch):
     assert cli._ask_select("Choose", [cli._choice("a", "Alpha"), cli._choice("b", "Beta")]) == "a"
 
 
-def test_file_picker_opens_only_after_enter_and_closes_hidden_root(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_native_file_picker_opens_only_after_enter(monkeypatch, tmp_path, cancelled):
     events = []
     path = tmp_path / "pool.csv"
     path.write_text("Q1\nStudy\n", encoding="utf-8")
 
-    class Root:
-        def withdraw(self):
-            events.append("withdraw")
+    def pick(title):
+        events.append(title)
+        return None if cancelled else str(path)
 
-        def attributes(self, *args):
-            pass
-
-        def destroy(self):
-            events.append("destroy")
-
-    def ask(**kwargs):
-        events.append("dialog")
-        return str(path)
-
-    monkeypatch.setitem(
-        sys.modules, "tkinter", SimpleNamespace(Tk=Root, filedialog=SimpleNamespace(askopenfilename=ask))
-    )
-    monkeypatch.setattr(cli, "_ask_text", lambda *args: events.append("enter") or "")
-    assert cli._select_csv() == path
-    assert events == ["enter", "withdraw", "dialog", "destroy"]
+    monkeypatch.setattr(cli, "_INQUIRER", False)
+    monkeypatch.setattr(file_picker, "available", lambda: True)
+    monkeypatch.setattr(file_picker, "pick_csv", pick)
+    monkeypatch.setattr(cli, "_ask_text", lambda *args, **kwargs: events.append("enter") or "")
+    if cancelled:
+        with pytest.raises(cli.FileSelectionCancelled):
+            cli._select_csv()
+    else:
+        assert cli._select_csv() == path
+    assert events == ["enter", "Choose response CSV"]
 
 
-@pytest.mark.parametrize("error", [RuntimeError("Tk unavailable"), ValueError("display unavailable")])
-def test_picker_failure_allows_pasting_path(monkeypatch, tmp_path, capsys, error):
+def test_picker_failure_allows_pasting_path(monkeypatch, tmp_path, capsys):
     path = tmp_path / "reference data.CSV"
     path.write_text("Q1\nStudy\n", encoding="utf-8")
 
-    def unavailable():
-        raise error
+    def unavailable(_):
+        raise file_picker.PickerUnavailable("display unavailable")
 
-    monkeypatch.setitem(
-        sys.modules, "tkinter", SimpleNamespace(Tk=unavailable, TclError=ValueError, filedialog=None)
-    )
+    monkeypatch.setattr(cli, "_INQUIRER", False)
+    monkeypatch.setattr(file_picker, "available", lambda: True)
+    monkeypatch.setattr(file_picker, "pick_csv", unavailable)
     values = iter(["", str(tmp_path / "missing.csv"), f'"{path}"'])
-    monkeypatch.setattr(cli, "_ask_text", lambda *args: next(values))
+    monkeypatch.setattr(cli, "_ask_text", lambda *args, **kwargs: next(values))
     assert cli._select_csv() == path
     assert "Paste a CSV path instead" in capsys.readouterr().out
 
 
-def test_csv_pasted_path_does_not_open_picker(monkeypatch, tmp_path):
+@pytest.mark.parametrize("picker_available", [False, True])
+def test_csv_pasted_path_does_not_open_picker(monkeypatch, tmp_path, picker_available):
     path = tmp_path / "reference data.csv"
     path.write_text("Q1\nStudy\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setitem(sys.modules, "tkinter", None)
-    monkeypatch.setattr(cli, "_ask_text", lambda *args: path.name)
+    monkeypatch.setattr(cli, "_INQUIRER", False)
+    monkeypatch.setattr(cli, "_clipboard_text", lambda: pytest.fail("Unexpected clipboard access."))
+    monkeypatch.setattr(file_picker, "available", lambda: picker_available)
+    monkeypatch.setattr(file_picker, "pick_csv", lambda _: pytest.fail("Pasting opened the file picker."))
+
+    def ask(message, *args, **kwargs):
+        assert ("press Enter to browse" in message) is picker_available
+        return path.name
+
+    monkeypatch.setattr(cli, "_ask_text", ask)
     assert cli._select_csv() == path
 
 
@@ -244,7 +246,8 @@ def test_existing_artifacts_are_not_overwritten(config, tmp_path):
     assert path.read_bytes() == before
 
 
-def setup_execution(config, monkeypatch):
+@pytest.fixture
+def serial_execution(config, monkeypatch, serial_mode):
     state = SimpleNamespace(calls=[], logs=[], log_metadata=[], clients=0, closed_clients=0)
 
     monkeypatch.setattr(inspector, "inspect_form", lambda url: config)
@@ -277,17 +280,15 @@ def setup_execution(config, monkeypatch):
     return state
 
 
-def test_batch_submits_exact_answers_with_one_http_client(config, monkeypatch):
-    state = setup_execution(config, monkeypatch)
-
+def test_batch_submits_exact_answers_with_one_http_client(config, serial_execution):
     cli._run_submit(config, answers=profiles())
-    assert state.clients == state.closed_clients == 1
-    assert state.calls == profiles()
-    assert state.log_metadata == [{"form_title": config.form_title}] * len(profiles())
+    assert serial_execution.clients == serial_execution.closed_clients == 1
+    assert serial_execution.calls == profiles()
+    assert serial_execution.log_metadata == [{"form_title": config.form_title}] * len(profiles())
 
 
-def test_false_result_stops_with_honest_count(config, monkeypatch):
-    state = setup_execution(config, monkeypatch)
+def test_false_result_stops_with_honest_count(config, monkeypatch, serial_execution):
+    state = serial_execution
     results = iter([(True, "checked"), (False, "Validation failed")])
     monkeypatch.setattr(state.client, "submit", lambda *args, **kwargs: next(results))
     with pytest.raises(ValueError, match="rejected"):
@@ -296,8 +297,8 @@ def test_false_result_stops_with_honest_count(config, monkeypatch):
     assert [row[3] for row in state.logs] == [True, False]
 
 
-def test_uncertain_submit_is_logged_once_and_never_retried(config, monkeypatch):
-    state = setup_execution(config, monkeypatch)
+def test_uncertain_submit_is_logged_once_and_never_retried(config, monkeypatch, serial_execution):
+    state = serial_execution
 
     def execute(*args, **kwargs):
         state.calls.append(1)
@@ -311,14 +312,13 @@ def test_uncertain_submit_is_logged_once_and_never_retried(config, monkeypatch):
     assert state.log_metadata[0]["uncertain"] is True
 
 
-def test_log_preflight_happens_before_http_client(config, monkeypatch):
-    state = setup_execution(config, monkeypatch)
+def test_log_preflight_happens_before_http_client(config, monkeypatch, serial_execution):
     monkeypatch.setattr(
         logger, "validate_log_path", lambda path: (_ for _ in ()).throw(ValueError("Old log"))
     )
     with pytest.raises(ValueError, match="Old log"):
         cli._run_submit(config, answers=profiles())
-    assert state.clients == 0
+    assert serial_execution.clients == 0
 
 
 def test_form_table_shows_full_contents_and_literal_markup(config, monkeypatch):
@@ -399,7 +399,7 @@ def test_main_error_exit_is_nonzero(monkeypatch):
     assert error.value.code == 1
 
 
-def test_saved_plan_interactive_next_choices(config, monkeypatch, tmp_path):
+def test_saved_plan_interactive_next_choices(config, monkeypatch, tmp_path, serial_mode):
     monkeypatch.chdir(tmp_path)
     target = cli._save_plan(config, profiles())
     monkeypatch.setattr(cli, "interactive_input", lambda: True)
@@ -454,7 +454,7 @@ def test_run_failures_preserve_batch(config, monkeypatch, tmp_path, abort):
     assert target.exists() and generated.exists()
 
 
-def test_wizard_submits_and_removes_completed_owned_files(config, monkeypatch, tmp_path):
+def test_wizard_submits_and_removes_completed_owned_files(config, monkeypatch, tmp_path, serial_mode):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_url_prompt", lambda: config.url)
     monkeypatch.setattr(cli, "_run_inspect", lambda *a, **kw: config)
@@ -467,9 +467,10 @@ def test_wizard_submits_and_removes_completed_owned_files(config, monkeypatch, t
         return next(choices)
 
     monkeypatch.setattr(cli, "_ask_select", select)
-    generated = generator.write_csv(config, profiles(), tmp_path / "generated.csv")
-    config._generated_artifacts = [generated]
-    monkeypatch.setattr(cli, "_prepare_source", lambda *args: profiles())
+    monkeypatch.setattr(cli, "_generate", lambda *args: profiles())
+    monkeypatch.setattr(
+        cli, "_prepare_source", lambda config, _: cli._prepare_ai_answers(config, None, "", save_csv=True)
+    )
     calls = []
 
     def confirmed_fill(c, **kwargs):
@@ -481,4 +482,18 @@ def test_wizard_submits_and_removes_completed_owned_files(config, monkeypatch, t
     monkeypatch.setattr(cli, "_run_submit", confirmed_fill)
     cli._new_batch_wizard()
     assert calls == [profiles()]
-    assert not generated.exists() and not list(tmp_path.glob("gformbot-responses*.json"))
+    assert not list(tmp_path.glob("gformbot-generated*.csv"))
+    assert not list(tmp_path.glob("gformbot-responses*.json"))
+
+
+def test_csv_changed_after_generation_is_kept_when_batch_is_cleared(config, monkeypatch, tmp_path):
+    from gformbot.local_cleanup import clear_batches
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_generate", lambda *args: profiles())
+    answers = cli._prepare_ai_answers(config, None, "", save_csv=True)
+    csv = tmp_path / "gformbot-generated.csv"
+    csv.write_text("User edits", encoding="utf-8")
+    plan = cli._save_plan(config, answers)
+    assert clear_batches() == (0, 1, 0)
+    assert csv.read_text(encoding="utf-8") == "User edits" and plan.is_file()

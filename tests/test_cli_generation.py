@@ -66,6 +66,7 @@ def test_terminal_generation_keeps_one_timer_through_quality_review(generation_c
     transcript = output.getvalue()
     assert "\x1b[2K" in transcript
     assert "Creating answers: 20/25 saved" in transcript
+    assert "Current replies" not in transcript
     assert "Quality checked: 0/25 saved" in transcript
     assert "Elapsed 00:12" in transcript
     assert "ETA" in transcript
