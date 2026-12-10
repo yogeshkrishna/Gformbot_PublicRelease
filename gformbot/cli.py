@@ -91,7 +91,7 @@ def _ask_text(message, default="", *, completed=False, watch_clipboard=None):
             options["output"] = create_output()
         prompt = inquirer.text(message=message, **options)
         if watch_clipboard is not None:
-            _watch_clipboard_link(prompt, watch_clipboard)
+            _watch_clipboard(prompt, *watch_clipboard)
         value = run_prompt(prompt, typing=True)
         if value is None:
             raise click.Abort()
@@ -205,17 +205,52 @@ def _info(message):
     console.print(Text(str(message), style="cyan"))
 
 
-def _clipboard_url():
-    try:
-        import pyperclip
+def _clipboard_readers():
+    commands = []
+    if sys.platform == "darwin":
+        commands.append(("pbpaste",))
+    elif sys.platform == "linux":
+        if os.environ.get("WAYLAND_DISPLAY"):
+            commands.append(("wl-paste", "--no-newline"))
+        if os.environ.get("DISPLAY"):
+            commands.extend(
+                (("xclip", "-selection", "clipboard", "-out"), ("xsel", "--clipboard", "--output"))
+            )
+    for name, *args in commands:
+        if executable := shutil.which(name):
+            yield [executable, *args]
 
-        value = pyperclip.paste().strip()
-        if not value.isprintable():
-            return None
-        valid, _ = _validate_form_url(value)
-        return value if valid else None
-    except Exception:
+
+def _clipboard_text():
+    if sys.platform == "win32":
+        try:
+            import pyperclip
+
+            return pyperclip.paste()
+        except Exception:
+            return ""
+    for command in _clipboard_readers():
+        try:
+            return subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                encoding="utf-8",
+                timeout=0.3,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            continue
+    return ""
+
+
+def _clipboard_url():
+    value = _clipboard_text().strip()
+    if not value.isprintable():
         return None
+    valid, _ = _validate_form_url(value)
+    return value if valid else None
 
 
 def _copy_to_clipboard(value):
@@ -244,11 +279,11 @@ def _copy_to_clipboard(value):
     return False
 
 
-class _ClipboardLink(Exception):
-    """Switch an empty URL prompt to clipboard confirmation."""
+class _ClipboardValue(Exception):
+    """Switch an empty prompt to clipboard confirmation."""
 
 
-def _watch_clipboard_link(prompt, previous):
+def _watch_clipboard(prompt, read, previous):
     from asyncio import sleep, to_thread
 
     session = prompt._session
@@ -260,13 +295,34 @@ def _watch_clipboard_link(prompt, previous):
             await sleep(0.25)
             if buffer.text:
                 continue
-            link = await to_thread(_clipboard_url)
-            if link and link != previous and not buffer.text and not app.is_done:
+            candidate = await to_thread(read)
+            if candidate and candidate != previous and not buffer.text and not app.is_done:
                 prompt.status["skipped"] = True
-                app.exit(exception=_ClipboardLink(link))
+                app.exit(exception=_ClipboardValue(candidate))
                 return
 
     app.pre_run_callables.append(lambda: app.create_background_task(check_clipboard()))
+
+
+def _prompt_with_clipboard(ask, label, read, accept, *, completed=False):
+    candidate = read() if _INQUIRER else None
+    options = {"completed": True} if completed else {}
+    while True:
+        if candidate and _ask_confirm(
+            f"Use the {label} in your clipboard? {candidate}",
+            default=True,
+            highlight_suffix=candidate,
+            **options,
+        ):
+            if (accepted := accept(candidate)) is not None:
+                return accepted
+        try:
+            while True:
+                watch = (read, candidate) if _INQUIRER else None
+                if (accepted := accept(ask(watch))) is not None:
+                    return accepted
+        except _ClipboardValue as found:
+            candidate = found.args[0]
 
 
 def _validate_form_url(url):
@@ -280,27 +336,22 @@ def _validate_form_url(url):
 
 
 def _url_prompt(*, completed=False):
-    url = _clipboard_url()
     options = {"completed": True} if completed else {}
-    while True:
-        if url and _ask_confirm(
-            f"Use the form URL in your clipboard? {url}", default=True, highlight_suffix=url, **options
-        ):
+
+    def accept(url):
+        valid, message = _validate_form_url(url)
+        if valid:
             return url
-        try:
-            while True:
-                entered = _ask_text(
-                    "Paste your public Google Form link", watch_clipboard=url or "", **options
-                )
-                valid, message = _validate_form_url(entered)
-                if valid:
-                    return entered
-                console.print(Text(message, style="yellow"))
-        except _ClipboardLink as found:
-            url = found.args[0]
-        except PromptBack:
-            if not url:
-                raise
+        console.print(Text(message, style="yellow"))
+        return None
+
+    return _prompt_with_clipboard(
+        lambda watch: _ask_text("Paste your public Google Form link", watch_clipboard=watch, **options),
+        "form URL",
+        _clipboard_url,
+        accept,
+        completed=completed,
+    )
 
 
 def _show_form(config):
@@ -556,43 +607,74 @@ class GenerationDeferred(Exception):
     """Return to Start with the AI draft saved."""
 
 
-def _pick_csv_file(title):
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except ImportError as exc:
-        raise ValueError("Python Tk support is unavailable.") from exc
-
-    try:
-        root = tk.Tk()
+def _csv_path(value, *, clipboard=False):
+    if not value or (clipboard and not value.isprintable()):
+        return None
+    # Preserve literal paths before trying shell escaping or environment expansion.
+    names = [value]
+    if os.name != "nt":
         try:
-            root.withdraw()
-            root.attributes("-topmost", True)
-            return filedialog.askopenfilename(parent=root, title=title, filetypes=[("CSV files", "*.csv")])
-        finally:
-            root.destroy()
-    except (OSError, RuntimeError, tk.TclError) as exc:
-        raise ValueError(str(exc)) from exc
+            words = shlex.split(value)
+        except ValueError:
+            words = []
+        if len(words) == 1 and words[0] != value:
+            names.append(words[0])
+    for name in names:
+        for convert in (Path, clean_path):
+            try:
+                path = convert(name)
+                # Only inspect local paths automatically. Network paths can still be typed.
+                if clipboard and str(path).startswith(("\\\\", "//")):
+                    continue
+                if path.suffix.lower() == ".csv" and path.is_file():
+                    return path
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return None
+
+
+def _clipboard_csv():
+    value = _clipboard_text().strip()
+    if "://" in value:
+        return None
+    path = _csv_path(value, clipboard=True)
+    return str(path) if path is not None and str(path).isprintable() else None
 
 
 def _select_csv(title="Choose response CSV"):
-    while True:
-        selected = _ask_text("Paste a CSV path, or press Enter to open the file picker")
-        if not selected:
+    from . import file_picker
+
+    can_browse = file_picker.available()
+
+    def ask(watch):
+        parts = ["Paste a CSV path"]
+        if sys.platform == "darwin":
+            parts.append("drag a file from Finder")
+        if can_browse:
+            parts.append("press Enter to browse")
+        message = ", ".join(parts[:-1] + [f"or {parts[-1]}"]) if len(parts) > 1 else parts[0]
+        return _ask_text(message, **({"watch_clipboard": watch} if watch is not None else {}))
+
+    def accept(selected):
+        nonlocal can_browse
+        if not selected and can_browse:
             try:
-                selected = _pick_csv_file(title)
-            except ValueError as exc:
-                _info(f"Could not open the file picker. Paste a CSV path instead. {exc}")
-                continue
-            if not selected:
+                selected = file_picker.pick_csv(title)
+            except file_picker.PickerUnavailable as exc:
+                can_browse = False
+                _info(f"{exc} Paste a CSV path instead.")
+                return None
+            if selected is None:
                 raise FileSelectionCancelled()
-        try:
-            path = clean_path(selected)
-            if path.suffix.lower() == ".csv" and path.is_file():
+        if (path := _csv_path(selected)) is not None:
+            try:
                 return path.resolve()
-        except (OSError, RuntimeError, ValueError):
-            pass
+            except (OSError, RuntimeError):
+                pass
         _info("Choose an existing .csv file.")
+        return None
+
+    return _prompt_with_clipboard(ask, "CSV path", _clipboard_csv, accept)
 
 
 def _mapping(config, headers, *, preview=True):
@@ -2434,6 +2516,8 @@ def doctor(check=False):
     """Check local prerequisites offline."""
     import importlib.util
 
+    from . import file_picker
+
     table = Table(title="Setup", header_style="bold cyan")
     table.add_column("Check")
     table.add_column("Result")
@@ -2449,8 +2533,6 @@ def doctor(check=False):
     for module, label, required in (
         ("urllib3", "HTTP client", True),
         ("certifi", "TLS certificates", True),
-        ("tkinter", "File picker", False),
-        ("pyperclip", "Clipboard", False),
     ):
         present = importlib.util.find_spec(module) is not None
         if required and not present:
@@ -2459,6 +2541,13 @@ def doctor(check=False):
             label,
             "Available" if present else "Missing" if required else "Missing (optional)",
         )
+    clipboard = (
+        importlib.util.find_spec("pyperclip") is not None
+        if sys.platform == "win32"
+        else next(_clipboard_readers(), None) is not None
+    )
+    table.add_row("Clipboard", "Available" if clipboard else "Missing (optional)")
+    table.add_row("File picker", "Available" if file_picker.available() else "Paste a path")
     writable = os.access(Path.cwd(), os.W_OK)
     table.add_row("Output folder", "Writable" if writable else "Not writable")
     console.print(table)
