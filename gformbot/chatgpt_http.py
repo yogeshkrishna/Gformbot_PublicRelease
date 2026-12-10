@@ -26,7 +26,7 @@ _JSON_LIMIT = 128_000
 _STREAM_LIMIT = 2_000_000
 _STREAM_TAIL_SECONDS = 0.05
 _STREAM_TAIL_BYTES = 8_192
-_DONE_EVENT = re.compile(rb"(?:^|(?<=[\r\n]))data:[ \t]*\[DONE\][ \t]*\r?\n\r?\n")
+_SSE_LINE_END = re.compile(rb"\r\n?|\n")
 
 
 class ChatHTTPError(ValueError):
@@ -149,40 +149,58 @@ def _provider_error(payload, *, status=None, stage="generation", headers=None):
     )
 
 
-def _parse_stream(
-    body: bytearray, *, failure: ChatHTTPError | None = None, headers=None, on_output=None
-) -> str:
-    pieces: list[str] = []
-    completed = False
-    offset = 0
-    for line in body.splitlines(keepends=on_output is not None):
-        if on_output is not None:
-            offset += len(line)
-        if not line.startswith(b"data:"):
-            continue
-        data = line[5:].strip()
+class _ReplyStream:
+    """Assemble complete SSE events and retain the latest assistant text."""
+
+    def __init__(self, headers):
+        self.headers = headers
+        self.done = self.has_text = False
+        self._first_line = True
+        self._pending_cr = False
+        self._line = bytearray()
+        self._data = []
+        self._pieces = []
+
+    def feed(self, chunk):
+        if self._pending_cr:
+            chunk = b"\r" + (chunk or b"\n")
+        self._pending_cr = chunk.endswith(b"\r")
+        if self._pending_cr:
+            chunk = chunk[:-1]
+        position = 0
+        for end in _SSE_LINE_END.finditer(chunk):
+            self._line.extend(chunk[position : end.start()])
+            position = end.end()
+            if self._first_line:
+                self._line = self._line.removeprefix(b"\xef\xbb\xbf")
+                self._first_line = False
+            if not self._line and self._data:
+                data = b"\n".join(self._data).strip()
+                self._data.clear()
+                self._event(data)
+                if self.done:
+                    return
+            elif self._line.startswith(b"data:"):
+                self._data.append(bytes(self._line[5:]).removeprefix(b" "))
+            elif self._line == b"data":
+                self._data.append(b"")
+            self._line.clear()
+        self._line.extend(chunk[position:])
+
+    def _event(self, data):
         if data == b"[DONE]":
-            completed = True
-            text = "".join(pieces).strip()
-            if text:
-                return text
-            break
+            self.done = True
+            return
+        if not data:
+            return
         try:
             event = json.loads(data)
         except (ValueError, RecursionError):
-            if failure is not None:
-                failure.partial_content = "".join(pieces)
-                raise failure from None
-            raise ChatHTTPError(
-                "ChatGPT HTTPS sent an invalid stream event.",
-                partial_content="".join(pieces),
-            ) from None
+            raise ChatHTTPError("ChatGPT HTTPS sent an invalid stream event.") from None
         if not isinstance(event, dict):
-            continue
+            return
         if event.get("error") or event.get("type") == "error":
-            error = _provider_error(event, headers=headers)
-            error.partial_content = "".join(pieces)
-            raise error
+            raise _provider_error(event, headers=self.headers)
 
         value = event.get("v")
         message = event.get("message")
@@ -194,7 +212,8 @@ def _parse_stream(
             if isinstance(author, dict) and author.get("role") == "assistant" and isinstance(content, dict):
                 parts = content.get("parts")
                 if isinstance(parts, list) and parts and all(isinstance(part, str) for part in parts):
-                    pieces = parts.copy()
+                    self._pieces = parts.copy()
+                    self.has_text = self.has_text or any(part.strip() for part in parts)
 
         operations = value if event.get("o") == "patch" and isinstance(value, list) else [event]
         for operation in operations:
@@ -203,18 +222,28 @@ def _parse_stream(
             fragment = operation.get("v")
             if isinstance(fragment, str):
                 if operation.get("o") == "append":
-                    pieces.append(fragment)
+                    self._append(fragment)
                 elif operation.get("o") == "replace":
-                    pieces = [fragment]
+                    self._pieces = [fragment]
+                    self.has_text = self.has_text or bool(fragment.strip())
         if isinstance(value, str) and not any(event.get(key) for key in ("o", "p", "type")):
-            pieces.append(value)
-        if on_output is not None and any(part.strip() for part in pieces):
-            on_output(offset)
-            on_output = None
-    if failure is None:
-        failure = ChatHTTPError("ChatGPT HTTPS ended without a complete answer.", retryable=not completed)
-    failure.partial_content = "".join(pieces)
-    raise failure
+            self._append(value)
+
+    def _append(self, text):
+        self._pieces.append(text)
+        self.has_text = self.has_text or bool(text.strip())
+
+    def text(self):
+        return "".join(self._pieces)
+
+    def result(self, failure=None):
+        text = self.text()
+        if self.done and (answer := text.strip()):
+            return answer
+        if failure is None:
+            failure = ChatHTTPError("ChatGPT HTTPS ended without a complete answer.", retryable=not self.done)
+        failure.partial_content = text
+        raise failure
 
 
 def _token(body: dict, key: str, stage: str) -> str:
@@ -367,10 +396,10 @@ class Client:
         streaming = extra_headers is not None
         limit = _STREAM_LIMIT if streaming else _JSON_LIMIT
         body = bytearray()
-        scan_from = 0
+        size = 0
+        stream = None
         failure = None
         response = None
-        arrivals = [] if streaming and stats is not None else None
         started = time.monotonic()
         try:
             payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
@@ -417,36 +446,33 @@ class Client:
             expected = "text/event-stream" if streaming else "application/json"
             if response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != expected:
                 raise ChatHTTPError(f"ChatGPT HTTPS returned an unexpected {stage} response.")
+            if streaming:
+                stream = _ReplyStream(response.headers)
             while True:
                 if self._cancelled.is_set():
                     raise ChatHTTPError("The ChatGPT HTTPS session was cancelled.")
                 if time.monotonic() >= deadline:
                     raise ChatHTTPError("ChatGPT HTTPS reached its time limit.", retryable=True)
-                chunk = response.read1(min(16_384, limit + 1 - len(body)))
+                chunk = response.read1(min(16_384, limit + 1 - size))
                 if not chunk:
+                    if stream is not None:
+                        stream.feed(b"")
                     break
-                body.extend(chunk)
-                if arrivals is not None:
-                    elapsed_ms = int((time.monotonic() - started) * 200) * 5
-                    if arrivals and arrivals[-1][1] == elapsed_ms:
-                        arrivals[-1] = (len(body), elapsed_ms)
-                    else:
-                        arrivals.append((len(body), elapsed_ms))
-                if len(body) > limit:
+                size += len(chunk)
+                if size > limit:
                     raise ChatHTTPError("ChatGPT HTTPS exceeded the response size limit.")
-                if streaming and b"\n" in chunk:
-                    if _DONE_EVENT.search(body, scan_from):
+                if stream is None:
+                    body.extend(chunk)
+                else:
+                    stream.feed(chunk)
+                    if stats is not None and stream.has_text and "first_output_ms" not in stats:
+                        stats["first_output_ms"] = int((time.monotonic() - started) * 200) * 5
+                    if stream.done:
                         _finish_stream_body(response, deadline, self._cancelled)
                         break
-                    # Retain the last line in case the event's blank separator arrives next.
-                    last_newline = body.rfind(b"\n")
-                    scan_from = max(scan_from, body.rfind(b"\n", scan_from, last_newline) + 1)
         except KeyboardInterrupt as interrupt:
-            if streaming and body:
-                try:
-                    interrupt.partial_content = _parse_stream(body)
-                except ChatHTTPError as error:
-                    interrupt.partial_content = error.partial_content
+            if stream is not None:
+                interrupt.partial_content = stream.text()
             raise
         except ChatHTTPError as error:
             failure = error
@@ -460,20 +486,9 @@ class Client:
                 response.close()
                 response.release_conn()
             if stats is not None:
-                stats.setdefault("response_bytes", len(body))
-        if streaming:
-            if arrivals:
-
-                def first_output(offset):
-                    stats["first_output_ms"] = next(elapsed for end, elapsed in arrivals if end >= offset)
-
-                return _parse_stream(
-                    body,
-                    failure=failure,
-                    headers=response.headers if response else None,
-                    on_output=first_output,
-                )
-            return _parse_stream(body, failure=failure, headers=response.headers if response else None)
+                stats.setdefault("response_bytes", size)
+        if stream is not None:
+            return stream.result(failure)
         if failure:
             raise failure
         return body

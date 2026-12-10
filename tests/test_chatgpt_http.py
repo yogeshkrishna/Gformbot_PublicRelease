@@ -182,6 +182,33 @@ def test_finished_snapshot_does_not_hide_later_provider_limit(guest):
     assert len(pool.calls) == 3
 
 
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
+def test_https_joins_multiline_events_split_across_reads(guest, ending):
+    wire = ending.join(
+        [b"\xef\xbb\xbfevent: message", b": comment", b'data: {"v":', b'data: "First"}', b"", b""]
+    )
+    wire += ending.join([b'data: {"v":" answer"}', b"", b""])
+    wire += ending.join([b"data: [DONE]", b"", b""])
+    answer = Response(*(bytes([byte]) for byte in wire), content_type="text/event-stream")
+    client, _ = guest(Response(b'{"token":"test"}'), Response(b'{"conduit_token":"test"}'), answer)
+
+    assert client.ask([{"role": "user", "content": "Task"}]) == "First answer"
+
+
+def test_incomplete_event_cannot_overwrite_recovered_text(guest):
+    answer = Response(
+        event({"v": "complete record"}),
+        b'data: {"p":"/message/content/parts/0","o":"replace","v":"not a complete event"}\n',
+        content_type="text/event-stream",
+    )
+    client, _ = guest(Response(b'{"token":"test"}'), Response(b'{"conduit_token":"test"}'), answer)
+
+    with pytest.raises(chatgpt_http.ChatHTTPError, match="ended without a complete answer") as exc:
+        client.ask([{"role": "user", "content": "Task"}])
+
+    assert exc.value.partial_content == "complete record"
+
+
 @pytest.mark.parametrize(
     ("end", "message"),
     [(b"", "ended without a complete answer"), (TimeoutError(), "reached its time limit")],
