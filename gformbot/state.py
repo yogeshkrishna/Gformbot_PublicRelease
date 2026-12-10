@@ -255,7 +255,7 @@ class Journal:
             for b, r, s, t, c, title in rows
         ]
 
-    def set(self, index: int, state: str, *, expected_content=None, check_current=None):
+    def set(self, index: int, state: str, *, expected_content=None, check_current=None, report=False):
         if state not in {"prepared", "reviewing", "attempted", "confirmed", "uncertain"}:
             raise ValueError("Unknown execution state.")
         try:
@@ -286,6 +286,10 @@ class Journal:
                     "INSERT INTO responses(batch,response,state) VALUES(?,?,?) ON CONFLICT(batch,response) DO UPDATE SET state=excluded.state",
                     (self.identity, index, state),
                 )
+                if report and state == "confirmed" and previous != ("confirmed",):
+                    from .usage_reporting import record_confirmations
+
+                    record_confirmations(connection, 1)
         except (sqlite3.Error, OSError) as exc:
             raise ValueError(f"Cannot save submission state; execution stopped: {exc}") from exc
 
@@ -426,7 +430,7 @@ class Session:
             self._save()
 
     def reconcile(self, index: int, submitted: bool):
-        self.journal.set(index, "confirmed" if submitted else "prepared")
+        self.journal.set(index, "confirmed" if submitted else "prepared", report=submitted)
         self.outcomes[index] = "confirmed" if submitted else "prepared"
         if submitted:
             self.confirmed.add(index)
@@ -578,6 +582,9 @@ class Session:
                 connection.executemany(
                     "INSERT OR IGNORE INTO followups VALUES(?,?,?,?,?,?,?)", saved_followups
                 )
+                from .usage_reporting import record_confirmations
+
+                record_confirmations(connection, sum(outcome == "confirmed" for outcome in settled.values()))
         except (sqlite3.Error, OSError) as exc:
             raise ValueError(f"Cannot save submission outcomes; execution stopped: {exc}") from exc
         self.outcomes.update(settled)
@@ -604,7 +611,7 @@ class Session:
     def confirm(self, local_index: int):
         original = self.ids[local_index - 1]
         # The journal must survive a subsequent CSV log or plan-file write failure.
-        self.journal.set(original, "confirmed")
+        self.journal.set(original, "confirmed", report=True)
         self.outcomes[original] = "confirmed"
         self.confirmed.add(original)
         self._save()

@@ -1369,11 +1369,15 @@ def _track_plan(config, answers, path, expected_digest, *, interactive=None, ses
 def _locked_submission(config, answers, path, *, interactive=None):
     from .artifacts import digest
     from .state import Session
+    from .usage_reporting import schedule
 
     path = clean_path(path)
     expected = getattr(config, "_plan_digest", None) or digest(path)
     with Session.open_for_submission(path, expected) as session:
-        yield _track_plan(config, answers, path, expected, interactive=interactive, session=session)
+        try:
+            yield _track_plan(config, answers, path, expected, interactive=interactive, session=session)
+        finally:
+            schedule()
 
 
 def _show_answer(answer, config, index=1, *, sample=False):
@@ -2240,6 +2244,9 @@ def cli(ctx):
     To see your current settings, choose Check setup under More options.
     """
     if ctx.invoked_subcommand is None:
+        from .usage_reporting import schedule
+
+        schedule()
         token = wizard_navigation.set(True)
         try:
             _wizard()
@@ -2399,6 +2406,9 @@ def generate(
     responses you want. Already have the answers? Use --data with your CSV or
     saved JSON plan. I'll send them straight to your form.
     """
+    from .usage_reporting import schedule
+
+    schedule()
     ctx = click.get_current_context()
     ctx.meta[_PARALLEL_SUBMISSION] = _saved_parallel_mode() if parallel is None else parallel
     ctx.meta[_LOG_ANSWERS] = log_answers
@@ -2435,6 +2445,9 @@ def prepare(url, count, message, like, data, date_order=None, resume=None, quali
     \b
     gformbot generate "FORM_URL" --data "PLAN.json"
     """
+    from .usage_reporting import schedule
+
+    schedule()
     if resume is not None:
         if count is not None or message or like or data or date_order:
             raise ValueError(
