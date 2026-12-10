@@ -14,10 +14,10 @@ from test_inspector import URL, document, item
 from test_routing import branch_items
 from urllib3.exceptions import ReadTimeoutError
 
-from gformbot import transport
+from gformbot import access, transport
 from gformbot.access import FormAccessError, SubmissionRejectedError, SubmissionUncertainError
 from gformbot.config import QuestionConfig, config_from_schema
-from gformbot.inspector import parse_form_html
+from gformbot.inspector import parse_form_html, schema_fingerprint
 
 FIELDS = '<input type="hidden" name="fbzx" value="fixture-token"><input type="hidden" name="pageHistory" value="0">'
 CONFIRMED = '<div class="vHW8K">Thanks for testing!</div>'
@@ -67,6 +67,49 @@ def fixture_client(monkeypatch, *responses, items=None, markup=None):
     options = []
     monkeypatch.setattr(transport.urllib3, "PoolManager", lambda **kwargs: options.append(kwargs) or pool)
     return config, pool, options
+
+
+@pytest.mark.parametrize("short_link", [False, True])
+def test_form_setup_classifies_each_page_once(monkeypatch, short_link):
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    fingerprint = schema_fingerprint(config)
+    responses = [Response(200, markup)]
+    expected = [URL]
+    if short_link:
+        config.url = "https://forms.gle/fixture"
+        responses.insert(0, Response(302, "", {"Location": URL}))
+        expected.insert(0, config.url)
+    pool = Pool(responses)
+    monkeypatch.setattr(transport.urllib3, "PoolManager", lambda **kw: pool)
+    calls = []
+    classify = access.classify_access
+
+    def record(document, url, status):
+        calls.append(url)
+        return classify(document, url, status)
+
+    monkeypatch.setattr(access, "classify_access", record)
+    with transport.Client(config, expected_fingerprint=fingerprint):
+        assert calls == expected
+    assert [(method, url) for method, url, _ in pool.calls] == [("GET", url) for url in expected]
+
+
+@pytest.mark.parametrize("url", [URL, "https://forms.gle/fixture"])
+@pytest.mark.parametrize("status", [200, 302])
+def test_form_setup_preserves_access_error_before_parsing_or_redirecting(monkeypatch, url, status):
+    markup = document([item(1, "Answer", 0)]) + FIELDS
+    config = config_from_schema(parse_form_html(markup, URL))
+    config.url = url
+    markup += '<div class="freebirdFormviewerViewResponseStatus">No longer accepting responses</div>'
+    headers = {"Location": URL} if status == 302 else {}
+    pool = Pool([Response(status, markup, headers)])
+    monkeypatch.setattr(transport.urllib3, "PoolManager", lambda **kw: pool)
+    with pytest.raises(FormAccessError) as failure:
+        transport.Client(config)
+    assert failure.value.state == "closed"
+    assert [method for method, *_ in pool.calls] == ["GET"]
+    assert pool.cleared
 
 
 def test_one_pool_submits_exact_profiles_without_retrying_or_following_post_redirects(monkeypatch):
@@ -367,7 +410,8 @@ def test_supplied_csv_full_cli_runs_without_ai_or_browser_automation(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "case", ["confirmed", "mixed", "interrupted", "changed plan", "closed display", "warmup failed"]
+    "case",
+    ["confirmed", "log answers", "mixed", "interrupted", "changed plan", "closed display", "warmup failed"],
 )
 def test_parallel_cli_uses_verified_receipts_and_preserves_partial_results(case, monkeypatch, tmp_path):
     from click.testing import CliRunner
@@ -419,7 +463,10 @@ def test_parallel_cli_uses_verified_receipts_and_preserves_partial_results(case,
         monkeypatch.setattr(Session, "finish_wave", prevent_plan_sync)
     if case == "closed display":
         monkeypatch.setattr(submission_wave.SubmissionProgress, "update", closed_progress)
-    result = CliRunner().invoke(cli.cli, ["generate", URL, "--parallel", "--data", str(data), "-n", "3"])
+    args = ["generate", URL, "--parallel", "--data", str(data), "-n", "3"]
+    if case == "log answers":
+        args.append("--log-answers")
+    result = CliRunner().invoke(cli.cli, args)
     receipts = Journal.read_wave_activity(tmp_path / "gformbot-runs.csv")
     if case == "warmup failed":
         assert not posted and not receipts
@@ -443,6 +490,10 @@ def test_parallel_cli_uses_verified_receipts_and_preserves_partial_results(case,
         assert "Could not update the batch file" in result.output
     assert len(paths) == (1 if partial or case == "changed plan" else 0)
     assert len(receipts) == 3
+    if case == "log answers":
+        assert sorted(json.loads(row["answers"])["1"] for row in receipts) == sorted(posted)
+    else:
+        assert all(row["answers"] == "" for row in receipts)
     blocks = Journal("").followups(log_path=tmp_path / "gformbot-runs.csv")
     assert sum(block["stage"] == "confirmation" for block in blocks) == (1 if partial else 3)
     assert data.read_text(encoding="utf-8").splitlines() == ["Q1", "café", "second", "third"]
