@@ -2051,7 +2051,7 @@ def _resume_generation(url, resume, *, evidence=None):
     from .locking import file_lock
 
     path = clean_path(resume).absolute()
-    with file_lock(path.with_name(path.name + ".resume")):
+    with file_lock(Draft.resume_lock_path(path)):
         draft = Draft.read(path)
         if url is None:
             _info(f"Form: {draft.config.form_title or 'Untitled form'}")

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import uuid
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -21,6 +22,7 @@ _KIND = "gformbot-ai-draft"
 _VERSION = 2
 _API_VERSION = 3
 _MAX_BYTES = 32 * 1024 * 1024
+_BUFFERED_WRITE_BYTES = 4 * 1024 * 1024
 _FIELDS = {
     "kind",
     "version",
@@ -287,8 +289,14 @@ def _storable_payload(payload):
         del payload["checksum"]
         payload["checksum"] = _digest(payload)
     # Check the canonical size with the checksum before writing compact JSON.
-    _encode(payload)
-    return payload, config
+    return payload, config, len(_encode(payload))
+
+
+def _write_snapshot(path, payload, canonical_size):
+    # Canonical JSON is at least as large as compact JSON. Stream large drafts
+    # to avoid holding another full serialized copy in memory during the write.
+    atomic_json(path, payload, compact=True, buffered=canonical_size <= _BUFFERED_WRITE_BYTES)
+    return _file_hash(_read_bytes(path))
 
 
 def _rows(rows):
@@ -296,7 +304,9 @@ def _rows(rows):
 
 
 def saved_paths():
-    return (previews.index_path().parent / "ai-drafts").glob("*.json")
+    directory = previews.index_path().parent / "ai-drafts"
+    if directory.is_dir() and directory.resolve() == directory.parent.resolve() / directory.name:
+        yield from directory.glob("*.json")
 
 
 def partition_flat_profiles(config, profiles, partials):
@@ -366,6 +376,10 @@ class Draft:
     def created_at(self):
         return datetime.fromisoformat(self._payload["created_at"])
 
+    @property
+    def owns_path(self):
+        return os.path.normcase(str(self.path)) == os.path.normcase(self._payload["owner_path"])
+
     def generation_progress(self):
         """Return saved responses, saved question groups, and known group total."""
         profiles = self.state["profiles"]
@@ -404,8 +418,16 @@ class Draft:
                 return f"{checked} quality checked"
         return f"{generated}/{total} generated"
 
+    @staticmethod
+    def resume_lock_path(path):
+        return path.with_name(path.name + ".resume")
+
+    @staticmethod
+    def active_lock_path(path):
+        return path.with_name(path.name + ".active")
+
     @classmethod
-    def create(cls, config, reference, instructions, partials, state, *, options=None):
+    def create(cls, config, reference, instructions, partials, state, *, options=None, active=None):
         validate_config(config)
         identity = str(uuid.uuid4())
         directory = previews.index_path().parent / "ai-drafts"
@@ -429,17 +451,18 @@ class Draft:
         }
         if modern:
             payload["options"] = {} if options is None else options
-        payload, stored = _storable_payload(payload)
+        payload, stored, canonical_size = _storable_payload(payload)
+        if active is not None:
+            active.enter_context(file_lock(cls.active_lock_path(path)))
         with file_lock(path):
             if path.exists() or path.is_symlink():
                 raise ValueError("AI draft destination already exists.")
-            atomic_json(path, payload, compact=True)
-            digest = _file_hash(_read_bytes(path))
+            digest = _write_snapshot(path, payload, canonical_size)
         return cls(path, payload, digest, stored)
 
     @classmethod
     def read(cls, path):
-        path = clean_path(path).absolute()
+        path = (path if isinstance(path, Path) else clean_path(path)).absolute()
         raw = _read_bytes(path)
         payload = _decode(raw)
         config = _validate(payload)
@@ -462,6 +485,12 @@ class Draft:
             raise ValueError("AI draft changed in another process. Reopen it before continuing.")
         return raw
 
+    @contextmanager
+    def active(self):
+        with file_lock(self.active_lock_path(self.path)):
+            self._unchanged()
+            yield
+
     def save(self, state):
         with file_lock(self.path):
             original = _decode(self._unchanged())
@@ -480,14 +509,15 @@ class Draft:
             if isinstance(state, dict) and "strategy" in state and payload["version"] == 1:
                 payload.update(version=_VERSION, options={})
             payload.pop("checksum")
-            payload, _ = _storable_payload(payload)
-            atomic_json(self.path, payload, compact=True)
-            self._digest = _file_hash(_read_bytes(self.path))
+            payload, _, canonical_size = _storable_payload(payload)
+            self._digest = _write_snapshot(self.path, payload, canonical_size)
         self._payload, self.state, self._strategy = payload, payload["state"], strategy
 
-    def finish(self):
-        """Remove only our original unchanged snapshot after its plan is saved."""
+    def finish(self, *, include_copies=False):
+        """Remove an unchanged snapshot. Only explicit cleanup allows copies."""
         with file_lock(self.path):
             self._unchanged()
-            if os.path.normcase(str(self.path)) == os.path.normcase(self._payload["owner_path"]):
+            if include_copies or self.owns_path:
                 self.path.unlink()
+                return True
+        return False

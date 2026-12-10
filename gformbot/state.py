@@ -241,7 +241,7 @@ class Journal:
             )
 
 
-def atomic_json(path: Path, payload: dict, *, compact=False):
+def atomic_json(path: Path, payload: dict, *, compact=False, buffered=False):
     """Flush before replacement so a process interruption keeps a valid document."""
     import os
     import tempfile
@@ -250,13 +250,15 @@ def atomic_json(path: Path, payload: dict, *, compact=False):
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
             temporary = Path(handle.name)
-            json.dump(
-                payload,
-                handle,
-                ensure_ascii=False,
-                indent=None if compact else 2,
-                separators=(",", ":") if compact else None,
-            )
+            options = {
+                "ensure_ascii": False,
+                "indent": None if compact else 2,
+                "separators": (",", ":") if compact else None,
+            }
+            if buffered:
+                handle.write(json.dumps(payload, **options))
+            else:
+                json.dump(payload, handle, **options)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())

@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 from dataclasses import replace
 
@@ -109,6 +110,40 @@ def test_interrupted_write_preserves_previous_snapshot(config, monkeypatch):
         draft.save(progress("Bob"))
     assert draft.path.read_bytes() == before
     assert Draft.load(draft.path, config).state == progress()
+
+
+@pytest.mark.parametrize("buffer_limit", [0, 4 * 1024 * 1024])
+def test_checkpoint_write_matches_existing_bytes(config, monkeypatch, buffer_limit):
+    monkeypatch.setattr(ai_draft, "_BUFFERED_WRITE_BYTES", buffer_limit)
+    draft = Draft.create(config, [{1: "参考"}], "", None, progress())
+    original = json.loads(draft.path.read_bytes())
+    draft.save(progress("Résumé\nSecond line"))
+    raw = draft.path.read_bytes()
+    updated = json.loads(raw)
+    assert updated["identity"] == original["identity"]
+    assert updated["checksum"] != original["checksum"]
+    expected = json.dumps(updated, ensure_ascii=False, separators=(",", ":")) + os.linesep
+    assert raw == expected.encode("utf-8")
+    assert Draft.read(draft.path).state == progress("Résumé\nSecond line")
+
+
+def test_checkpoint_sync_failure_preserves_existing_snapshot(config, monkeypatch):
+    draft = Draft.create(config, None, "", None, progress())
+    before = draft.path.read_bytes()
+    files_before = set(draft.path.parent.iterdir())
+
+    def fail_sync(_):
+        raise OSError("simulated disk sync failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_sync)
+        with pytest.raises(OSError, match="disk sync failure"):
+            draft.save(progress("Bob"))
+
+    assert draft.path.read_bytes() == before
+    assert set(draft.path.parent.iterdir()) == files_before
+    draft.save(progress("Carol"))
+    assert Draft.read(draft.path).state == progress("Carol")
 
 
 def test_flat_checkpoint_round_trip_keeps_review_progress_and_options(config):

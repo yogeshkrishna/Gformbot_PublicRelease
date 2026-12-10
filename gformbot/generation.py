@@ -6,7 +6,7 @@ import json
 import os
 import uuid
 from collections import defaultdict
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 
@@ -115,6 +115,7 @@ class Generation:
         self._retry_exhausted = draft is not None
         self._last_group_progress = None
         self._timing = None
+        self._active_draft = None
         spec = deepcopy(self.options.get("policy") or {})
         override = self.setup.get("evidence", {})
         if evidence is not None:
@@ -190,6 +191,7 @@ class Generation:
                 self.partials,
                 self.state,
                 options=self.options,
+                active=self._active_draft,
             )
             self.config._generation_draft = self.draft
             self.status("Draft created. You can continue from Continue batches if generation stops.")
@@ -629,7 +631,10 @@ class Generation:
             self._timing = GenerationTiming()
             client_options["timing"] = self._timing
         completed = False
+        self._active_draft = ExitStack()
         try:
+            if self.draft is not None:
+                self._active_draft.enter_context(self.draft.active())
             with closing(self._open_client(**client_options)) as client:
                 options = {
                     "reference": self.reference,
@@ -672,5 +677,7 @@ class Generation:
                 completed = True
                 return rows
         finally:
+            self._active_draft.close()
+            self._active_draft = None
             if self._timing is not None and (path := self._timing.save(completed=completed)):
                 self.status(f"AI timing saved: {path}")
