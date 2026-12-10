@@ -40,7 +40,7 @@ class Runner:
         log_result(
             self.config.log_file,
             self.original(index),
-            self.answers[index - 1],
+            self.answers[index - 1] if getattr(self.config, "_log_answers", False) else None,
             ok,
             message,
             form_title=self.config.form_title,
@@ -66,6 +66,7 @@ class Runner:
 
                 return run_wave(self, preview=preview)
             self.validate_answers()
+            self.followups.journal.register_activity_log(c.log_file)
             return self._http(compact=compact)
         finally:
             self.followups.show(self.ui)

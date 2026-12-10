@@ -379,6 +379,7 @@ def run_wave(runner, *, preview=None):
         raise ValueError("Parallel submissions require a saved response batch.")
     count = len(runner.answers)
     total = len(session.payload["responses"])
+    log_answers = getattr(config, "_log_answers", False)
     session.start()
     config._plan_digest = session.digest
     sync_error = None
@@ -400,7 +401,8 @@ def run_wave(runner, *, preview=None):
                 observe=lambda *note, observations=observations: observations.append(note),
                 validated=True,
             )
-            prepared.append((body, observations, json.dumps(answer, ensure_ascii=False, allow_nan=False)))
+            recorded = json.dumps(answer, ensure_ascii=False, allow_nan=False) if log_answers else ""
+            prepared.append((body, observations, recorded))
         outcomes = _run_rolling(runner, pool, clients, prepared, stopped, progress)
         try:
             session.finish_wave()

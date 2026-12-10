@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 DEFAULT_CONFIG_NAME = "gformbot_config.yaml"
+DEFAULT_LOG_NAME = "gformbot-runs.csv"
 
 
 def clean_path(value: str | Path) -> Path:
@@ -65,7 +66,7 @@ class RunConfig:
     min_delay: float = 0.25
     max_delay: float = 0.75
     max_runs: int = 500
-    log_file: str = "gformbot-runs.csv"
+    log_file: str = DEFAULT_LOG_NAME
     sections: list[str] = field(default_factory=list)
     unsupported: list[str] = field(default_factory=list)
     confirmation_text: str = ""
@@ -342,7 +343,7 @@ def config_to_dict(config: RunConfig) -> dict:
     return value
 
 
-def config_from_dict(value: dict) -> RunConfig:
+def config_from_dict(value: dict, *, log_file: str | None = None) -> RunConfig:
     if not isinstance(value, dict):
         raise ValueError("Configuration must be an object.")
     data = dict(value)
@@ -350,6 +351,8 @@ def config_from_dict(value: dict) -> RunConfig:
     if not isinstance(settings, dict):
         raise ValueError("run_settings must be an object.")
     data.update(settings)
+    if log_file is not None:
+        data["log_file"] = log_file
     # Older plans stored a separate media prompt. Keep their answers and ignore that prompt.
     data.pop("media_context", None)
     # Retired browser settings are consumed only for saved-file compatibility.

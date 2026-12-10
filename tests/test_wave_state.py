@@ -89,6 +89,45 @@ def test_local_indices_respect_confirmed_original_ids(saved):
     assert Journal.read_wave_activity(saved[2].with_name("other.csv"), 10) == []
 
 
+def test_clearing_activity_keeps_duplicate_protection_and_other_logs(saved, tmp_path):
+    from gformbot.logger import clear_activity, clear_all_activity, log_result
+
+    current = session(saved)
+    current.before_wave([1, 2])
+    current.settle_wave(
+        {1: "confirmed", 2: "uncertain"},
+        activity=[activity(saved, 1), activity(saved, 2, "UNCERTAIN")],
+        followups=[followup(saved)],
+    )
+    selected = saved[2]
+    other = tmp_path / "other-dir" / "other.csv"
+    for path in (selected, other):
+        log_result(path, 1, None, True, "confirmed")
+    current.journal.record_followups(1, [(2, "section", {"text": "Other"})], other, "Other form")
+
+    clear_activity(selected)
+    assert not selected.exists()
+    assert Journal.read_wave_activity(selected) == []
+    assert current.journal.followups(log_path=selected) == []
+    assert Journal.activity_logs() == {other}
+    assert other.is_file() and current.journal.followups(log_path=other)
+
+    unrelated = tmp_path / "unrelated.csv"
+    unrelated.write_text("own,answers\nkeep,both\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="different format"):
+        clear_activity(unrelated)
+    removed, skipped = clear_all_activity(unrelated, tmp_path / "missing.csv")
+    assert removed == 2 and skipped == [unrelated]
+    assert unrelated.read_text(encoding="utf-8") == "own,answers\nkeep,both\n"
+    assert not other.exists()
+    assert current.journal.followups(log_path=other) == []
+    assert Journal.activity_logs() == set()
+    assert current.journal.states() == {1: "confirmed", 2: "uncertain"}
+    reopened = session(saved)
+    assert reopened.confirmed == {1}
+    assert reopened.uncertain() == [2]
+
+
 @pytest.mark.parametrize("indices", [[], [0], [True], [1, 1], [5]])
 def test_invalid_wave_does_not_claim_any_response(saved, indices):
     current = session(saved)

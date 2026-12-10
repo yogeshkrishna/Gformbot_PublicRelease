@@ -8,7 +8,10 @@ from threading import Barrier, BrokenBarrierError, Event
 
 import pytest
 
-from gformbot.logger import log_result, validate_log_path
+from gformbot import logger
+from gformbot.locking import FileLockError
+from gformbot.logger import clear_activity, clear_all_activity, log_result, recent_results, validate_log_path
+from gformbot.state import Journal
 
 
 def test_appends_complete_answers_and_one_header(tmp_path):
@@ -37,6 +40,23 @@ def test_empty_log_receives_header(tmp_path):
     assert len(rows) == 2
 
 
+def test_runner_logs_answers_only_when_enabled(tmp_path):
+    from gformbot.config import RunConfig
+    from gformbot.execution import Runner
+
+    path = tmp_path / "results.csv"
+    config = RunConfig(url="https://example.test", log_file=path)
+    runner = Runner(config, [{1: "private answer"}], None)
+    runner.log(1, True, "confirmed")
+    assert "private answer" not in path.read_text(encoding="utf-8")
+
+    config._log_answers = True
+    runner.log(1, True, "confirmed")
+    rows, skipped = recent_results(path, 10)
+    assert skipped == 0
+    assert [row["answers"] for row in rows] == ['{"1": "private answer"}', ""]
+
+
 def test_preflight_does_not_create_a_log(tmp_path):
     path = tmp_path / "not-created" / "results.csv"
     validate_log_path(path)
@@ -57,6 +77,28 @@ def test_legacy_log_rejected_before_execution_and_preserved(tmp_path):
 def test_directory_is_rejected_as_log(tmp_path):
     with pytest.raises(ValueError, match="not a file"):
         validate_log_path(tmp_path)
+
+
+@pytest.mark.parametrize("sidecar", [False, True])
+@pytest.mark.parametrize("link_type", ["symlink_to", "hardlink_to"])
+def test_link_rejected_for_activity_writes_and_cleanup(tmp_path, sidecar, link_type):
+    path = tmp_path / "activity.csv"
+    target = tmp_path / "original.csv"
+    target.write_text("timestamp,run,status,message,answers\n", encoding="utf-8")
+    original = target.read_bytes()
+    if sidecar:
+        path.write_bytes(original)
+    link = path.with_suffix(".csv.lock") if sidecar else path
+    try:
+        getattr(link, link_type)(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"{link_type} is unavailable: {exc}")
+    for check in (validate_log_path, clear_activity):
+        with pytest.raises(ValueError, match="regular local file"):
+            check(path)
+    with pytest.raises(ValueError, match="regular local file"):
+        log_result(path, 1, {1: "Answer"}, True, "confirmed")
+    assert target.read_bytes() == original and link.is_file()
 
 
 def test_invalid_json_answer_does_not_create_partial_log(tmp_path):
@@ -147,3 +189,34 @@ def test_append_permission_failure_preserves_existing_bytes_and_releases_lock(tm
     log_result(path, 3, {1: "Third"}, True, "confirmed")
     with path.open(encoding="utf-8", newline="") as stream:
         assert [row["run"] for row in csv.DictReader(stream)] == ["1", "3"]
+
+
+def test_reset_clears_other_activity_and_can_retry_locked_log(tmp_path, monkeypatch):
+    locked = tmp_path / "first.csv"
+    other = tmp_path / "other-dir" / "other.csv"
+    journal = Journal("retained-recovery")
+    journal.set(1, "confirmed")
+    journal.set(2, "uncertain")
+    for index, path in enumerate((locked, other), 1):
+        log_result(path, index, {1: "Local answer"}, True, "confirmed")
+        journal.record_followups(index, [(2, "section", {"text": "Saved instructions"})], path, "Form")
+    before = locked.read_bytes()
+    original = logger.file_lock
+
+    def refuse_locked(path, **kwargs):
+        if path == locked:
+            raise FileLockError("Log is in use")
+        return original(path, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(logger, "file_lock", refuse_locked)
+        with pytest.raises(FileLockError, match="in use"):
+            clear_activity(locked)
+        assert clear_all_activity() == (2, [locked])
+
+    assert not other.exists() and journal.followups(log_path=other) == []
+    assert locked.read_bytes() == before and journal.followups(log_path=locked)
+    assert Journal.activity_logs() == {locked}
+    assert clear_all_activity() == (2, [])
+    assert not locked.exists() and Journal.activity_logs() == set()
+    assert journal.states() == {1: "confirmed", 2: "uncertain"}

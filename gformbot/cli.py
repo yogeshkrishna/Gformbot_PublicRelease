@@ -29,6 +29,7 @@ from rich.text import Text
 from . import __version__
 from .config import (
     DEFAULT_CONFIG_NAME,
+    DEFAULT_LOG_NAME,
     RunConfig,
     clean_path,
     config_from_dict,
@@ -55,6 +56,7 @@ _CONTINUE_BATCHES = "Continue batches"
 _MEDIA_LINKS = "Show media links"
 _API_SETTINGS = "gformbot.api_settings"
 _PARALLEL_SUBMISSION = "gformbot.parallel_submission"
+_LOG_ANSWERS = "gformbot.log_answers"
 _SERIAL_MODE = "One at a time (safest, submits in order)"
 _PARALLEL_MODE = "Parallel (experimental, responses can arrive out of order)"
 _START_ACCENTS = {"quick": "#d3a6ff", "new": "#6bd8a2"}
@@ -991,51 +993,66 @@ def _show_quality_warnings(warnings):
 
 
 def _load_plan(path):
-    from .generator import validate_answer
-    from .inspector import schema_fingerprint
-    from .routing import Routing
-
     try:
         snapshot = clean_path(path).read_bytes()
         payload = json.loads(snapshot.decode("utf-8-sig"))
-        if payload.get("schema_version") not in (1, 2) or payload.get("kind") != "gformbot-run":
-            raise ValueError("Unknown response plan format.")
-        config = config_from_dict(payload["config"])
-        config._plan_digest = hashlib.sha256(snapshot).hexdigest()
-        config._instructions_known = "instructions" in payload["config"]
-        if schema_fingerprint(config) != payload["form_fingerprint"]:
-            raise ValueError("The plan's form schema was changed; prepare a fresh plan.")
-        routes = Routing(config)
-        answers = [validate_answer(config, answer, routing=routes) for answer in payload["responses"]]
-        if len(answers) != config.count:
-            raise ValueError("The saved response count is inconsistent.")
-        requested = payload.get("requested_count", config.count)
-        if type(requested) is not int or not config.count <= requested <= config.max_runs:
-            raise ValueError("The saved requested response count is invalid.")
-        config._requested_count = requested
-        submitted = payload.get("submitted_indices", [])
-        if (
-            not isinstance(submitted, list)
-            or any(type(i) is not int or not 1 <= i <= config.count for i in submitted)
-            or len(set(submitted)) != len(submitted)
-        ):
-            raise ValueError("The saved submission progress is invalid.")
-        from .state import Journal, batch_id
-
-        journal_states = Journal(batch_id(payload)).states()
-        config._submitted_indices = sorted(
-            set(submitted) | {i for i, state in journal_states.items() if state == "confirmed"}
-        )
-        config._outcomes = journal_states
-        config._submission_started = payload.get("submission_started") is True
-        config._quality_warnings = _quality_warnings(
-            payload, set(range(1, len(answers) + 1)) - set(config._submitted_indices)
-        )
-        if not Path(config.log_file).is_absolute():
-            config.log_file = str(clean_path(path).resolve().parent / config.log_file)
+        config, answers, _ = _validate_plan_snapshot(snapshot, payload)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"Cannot load response plan {path}: {exc}") from exc
     return config, answers
+
+
+def _matching_local_config(config):
+    from .inspector import schema_fingerprint
+
+    path = Path(DEFAULT_CONFIG_NAME)
+    if path.is_file():
+        saved = load_config(path)
+        if schema_fingerprint(saved) == schema_fingerprint(config):
+            return saved
+    return None
+
+
+def _validate_plan_snapshot(snapshot, payload):
+    from .generator import validate_answer
+    from .inspector import schema_fingerprint
+    from .routing import Routing
+    from .state import Journal, batch_id
+
+    if payload.get("schema_version") not in (1, 2) or payload.get("kind") != "gformbot-run":
+        raise ValueError("Unknown response plan format.")
+    config = config_from_dict(payload["config"], log_file=DEFAULT_LOG_NAME)
+    config._plan_digest = hashlib.sha256(snapshot).hexdigest()
+    config._instructions_known = "instructions" in payload["config"]
+    if schema_fingerprint(config) != payload["form_fingerprint"]:
+        raise ValueError("The plan's form schema was changed; prepare a fresh plan.")
+    routes = Routing(config)
+    answers = [validate_answer(config, answer, routing=routes) for answer in payload["responses"]]
+    if len(answers) != config.count:
+        raise ValueError("The saved response count is inconsistent.")
+    requested = payload.get("requested_count", config.count)
+    if type(requested) is not int or not config.count <= requested <= config.max_runs:
+        raise ValueError("The saved requested response count is invalid.")
+    config._requested_count = requested
+    submitted = payload.get("submitted_indices", [])
+    if (
+        not isinstance(submitted, list)
+        or any(type(i) is not int or not 1 <= i <= config.count for i in submitted)
+        or len(set(submitted)) != len(submitted)
+    ):
+        raise ValueError("The saved submission progress is invalid.")
+
+    identity = batch_id(payload)
+    journal_states = Journal(identity).states()
+    config._submitted_indices = sorted(
+        set(submitted) | {i for i, state in journal_states.items() if state == "confirmed"}
+    )
+    config._outcomes = journal_states
+    config._submission_started = payload.get("submission_started") is True
+    config._quality_warnings = _quality_warnings(
+        payload, set(range(1, len(answers) + 1)) - set(config._submitted_indices)
+    )
+    return config, answers, identity
 
 
 def _track_plan(config, answers, path, expected_digest, *, interactive=None, session=None):
@@ -1155,6 +1172,7 @@ def _edit_batch(config, answers, path):
 
     path = clean_path(path)
     expected = digest(path)
+    log_file = config.log_file
     config, answers = _load_plan(path)
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     journal = Journal(batch_id(payload))
@@ -1180,6 +1198,7 @@ def _edit_batch(config, answers, path):
     _info("Opening the local response editor. Finish in the editor to return here.")
     review(config, answers, save, statuses)
     current, rows = _load_plan(path)
+    current.log_file = log_file
     return current, rows, path
 
 
@@ -1251,7 +1270,9 @@ def _manage_batch(config, answers, path, *, keep_files=False):
             except PromptBack:
                 connections.close()
                 preview = None
+                log_file = config.log_file
                 config, answers = _load_plan(path)
+                config.log_file = log_file
                 continue
             return
 
@@ -1270,7 +1291,13 @@ def _run_ui():
 def _runner(config, answers):
     from .execution import Runner
 
+    config._log_answers = _log_answers_enabled()
     return Runner(config, answers, _run_ui(), getattr(config, "_session", None))
+
+
+def _log_answers_enabled():
+    ctx = click.get_current_context(silent=True)
+    return bool(ctx and ctx.meta.get(_LOG_ANSWERS))
 
 
 def _submission_mode_path():
@@ -1636,6 +1663,12 @@ def _resume_batch():
                 selected = SavedPreview(path, config, answers)
             else:
                 _info(f"Form: {selected.config.form_title or 'Untitled form'}")
+            try:
+                local = _matching_local_config(selected.config)
+            except (OSError, ValueError):
+                local = None
+            if local is not None:
+                selected.config.log_file = local.log_file
             _manage_batch(selected.config, selected.answers, selected.path)
         except PromptBack:
             continue
@@ -1733,45 +1766,22 @@ def _submission_mode():
 
 
 def _more_options():
-    viewed = None
-    try:
-        while True:
-            choices = [
-                _choice("inspect", "View a form's questions"),
-                _choice("doctor", "Check setup"),
-                _choice("activity", "View recent activity"),
-                _choice("back", "Back"),
-            ]
-            options = {}
-            if viewed is not None and viewed.media:
-                choices.insert(1, _choice("media", _MEDIA_LINKS))
-                options["media"] = viewed
-            task = _ask_select("More options", choices, **options)
-            if task == "media":
-                console.print(_media_table(viewed, plain_links=True))
-                continue
-            _stop_media_discovery(viewed)
-            viewed = None
-            if task == "back":
-                return
-            if task == "inspect":
-                try:
-                    viewed = _run_inspect(_url_prompt())
-                except PromptBack:
-                    continue
-                except ValueError as exc:
-                    console.print(Text(str(exc), style="yellow"))
-            elif task == "doctor":
-                _check_setup()
-            elif task == "activity":
-                try:
-                    _activity_menu()
-                except PromptBack:
-                    continue
-                except (OSError, ValueError) as exc:
-                    _info(f"Could not read recent activity: {exc}")
-    finally:
-        _stop_media_discovery(viewed)
+    choices = [
+        _choice("doctor", "Check setup"),
+        _choice("activity", "View recent activity"),
+        _choice("back", "Back"),
+    ]
+    while True:
+        task = _ask_select("More options", choices)
+        if task == "back":
+            return
+        if task == "doctor":
+            _check_setup()
+        elif task == "activity":
+            try:
+                _activity_summary(_read_activity(DEFAULT_LOG_NAME, 20))
+            except (OSError, ValueError) as exc:
+                _info(f"Could not read recent activity: {exc}")
 
 
 def _new_batch_wizard():
@@ -1847,7 +1857,7 @@ def _form_choices(config):
             continue
         if answers is None:
             continue
-        config.log_file = "gformbot-runs.csv"
+        config.log_file = DEFAULT_LOG_NAME
         target = _save_plan(config, answers, source=picked)
         try:
             _manage_batch(config, answers, target)
@@ -1943,19 +1953,17 @@ def _command_answers(
     if data and clean_path(data).suffix.lower() not in {".csv", ".json"}:
         raise ValueError("--data needs a CSV file or saved response JSON.")
     current = _run_inspect(url, display=False)
-    config = current
-    if Path(DEFAULT_CONFIG_NAME).is_file():
-        previous = load_config(DEFAULT_CONFIG_NAME)
-        if schema_fingerprint(previous) == schema_fingerprint(current):
-            config = previous
-            config.instructions = current.instructions
+    config = _matching_local_config(current) or current
+    config.instructions = current.instructions
     config.requires_signin = current.requires_signin
     config.one_response = current.one_response
     config.email_collection = current.email_collection
     if date_order is not None:
         config.csv_date_order = date_order
     if data and clean_path(data).suffix.lower() == ".json":
+        log_file = config.log_file
         config, answers = _load_plan(data)
+        config.log_file = log_file
         if schema_fingerprint(config) != schema_fingerprint(current):
             raise ValueError("The saved responses belong to a different or changed form.")
         if config._instructions_known and config.instructions != current.instructions:
@@ -2012,12 +2020,14 @@ def _command_answers(
     default=None,
     help="Send several at a time or go one by one. Applies to this run.",
 )
+@click.option("--log-answers", is_flag=True, help="Keep this run's full answers in your local activity log.")
 def generate(
-    url, count, message, like, data, date_order=None, quality=None, parallel=None
+    url, count, message, like, data, date_order=None, quality=None, parallel=None, log_answers=False
 ):
     """Generate answers and submit them automatically over HTTP."""
     ctx = click.get_current_context()
     ctx.meta[_PARALLEL_SUBMISSION] = _saved_parallel_mode() if parallel is None else parallel
+    ctx.meta[_LOG_ANSWERS] = log_answers
     config, answers, path, owned = _command_answers(
         url,
         count,
@@ -2489,6 +2499,9 @@ def _activity_details(row):
     for label, key in (("Result", "message"), ("Batch", "batch_id"), ("Form link", "form_url")):
         if row.get(key):
             console.print(Text(f"{label}: {row[key]}"))
+    if not row.get("answers"):
+        _info("Answers were not saved for this response.")
+        return
     try:
         answers = json.loads(row["answers"])
     except (ValueError, RecursionError):
@@ -2512,50 +2525,44 @@ def _activity_followups(log_path, last):
     display(Journal("").followups(log_path=log_path, last=last), _run_ui(), full=True)
 
 
-def _activity_menu():
-    from .logger import result_label, result_time
-
-    path, last = "gformbot-runs.csv", 20
-    rows = _read_activity(path, last)
-    _activity_summary(rows)
-    while True:
-        choices = [_choice("details", "View response details")] if rows else []
-        choice = _ask_select(
-            "Recent activity",
-            choices + [_choice("followups", "Form instructions and links"), _choice("back", "Back")],
-        )
-        if choice == "back":
-            return
-        if choice == "followups":
-            _activity_followups(path, last)
-            continue
-        try:
-            index = _ask_select(
-                "Which result?",
-                [
-                    _choice(
-                        i,
-                        f"{result_time(row)} · {result_label(row)} · Response {row['run']} · {_result_status(row)[0]}",
-                    )
-                    for i, row in enumerate(rows)
-                ]
-                + [_choice("back", "Back")],
-            )
-        except PromptBack:
-            continue
-        if index != "back":
-            _activity_details(rows[index])
-
-
 @cli.command()
-@click.argument("log_path", default="gformbot-runs.csv")
-@click.option("-n", "--last", default=20, type=click.IntRange(1, 500))
-@click.option("--followups", is_flag=True, help="Show saved form instructions and links.")
-@click.option("--details", is_flag=True, help="Include full answers and result details.")
-def log(log_path, last, followups, details):
-    """Show recent run results, newest first."""
+@click.argument("log_path", default=DEFAULT_LOG_NAME)
+@click.option(
+    "-n",
+    "--last",
+    default=20,
+    type=click.IntRange(1, 500),
+    help="How many recent results? I show 20 by default.",
+)
+@click.option("--followups", is_flag=True, help="See the form's instructions or links from after submission.")
+@click.option("--details", is_flag=True, help="See what happened and read any answers you chose to log.")
+@click.option("--clear", is_flag=True, help="Clear the activity in this log.")
+@click.option("--yes", is_flag=True, help="Use with --clear to skip the confirmation.")
+def log(log_path, last, followups, details, clear, yes):
+    """See your recent runs.
+
+    Looking for a past run? I'll show the newest activity first. Use --details
+    to see what happened in each run.
+    """
     if followups and details:
         raise click.UsageError("Choose either --followups or --details.")
+    if yes and not clear:
+        raise click.UsageError("--yes requires --clear.")
+    if clear:
+        from click.core import ParameterSource
+
+        from .logger import clear_activity
+
+        if (
+            followups
+            or details
+            or click.get_current_context().get_parameter_source("last") is not ParameterSource.DEFAULT
+        ):
+            raise click.UsageError("Use --clear without display options.")
+        if yes or click.confirm(f"Clear activity for {clean_path(log_path).absolute()}?"):
+            cleared = clear_activity(log_path)
+            _info("Activity cleared." if cleared else "No activity to clear.")
+        return
     if followups:
         _activity_followups(log_path, last)
         return

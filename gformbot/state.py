@@ -46,11 +46,19 @@ class Journal:
         self.path = previews.index_path().with_name("runs.sqlite3")
 
     @contextmanager
-    def _connect(self):
+    def _database(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.path, timeout=10)
         try:
             connection.execute("PRAGMA synchronous=FULL")
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    @contextmanager
+    def _connect(self):
+        with self._database() as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS responses (batch TEXT NOT NULL, response INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(batch, response))"
             )
@@ -69,10 +77,8 @@ class Journal:
                 "log_path TEXT NOT NULL, form_url TEXT NOT NULL, form_title TEXT NOT NULL)"
             )
             connection.execute("CREATE INDEX IF NOT EXISTS wave_activity_log ON wave_activity(log_path)")
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+            connection.execute("CREATE TABLE IF NOT EXISTS activity_logs (path TEXT PRIMARY KEY)")
+            yield connection
 
     def states(self) -> dict[int, str]:
         if not self.path.exists():
@@ -107,6 +113,58 @@ class Journal:
                     for section, stage, block in observations
                 ),
             )
+
+    def register_activity_log(self, log_path) -> None:
+        """Remember a CSV destination once before a serial run starts."""
+        from .config import clean_path
+
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO activity_logs VALUES(?)", (str(clean_path(log_path).resolve()),)
+                )
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot register submission activity: {exc}") from exc
+
+    @staticmethod
+    def activity_logs() -> set[Path]:
+        journal = Journal("")
+        if not journal.path.exists():
+            return set()
+        try:
+            with journal._connect() as connection:
+                return {
+                    Path(path)
+                    for (path,) in connection.execute(
+                        "SELECT path FROM activity_logs UNION SELECT log_path FROM wave_activity "
+                        "UNION SELECT log_path FROM followups"
+                    )
+                }
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot read saved activity locations: {exc}") from exc
+
+    @staticmethod
+    def clear_activity(log_path=None) -> int:
+        """Remove activity without resetting any response state or batch identity."""
+        from .config import clean_path
+
+        journal = Journal("")
+        if not journal.path.exists():
+            return 0
+        parameters = () if log_path is None else (str(clean_path(log_path).resolve()),)
+        suffix = " WHERE log_path=?" if parameters else ""
+        try:
+            with journal._connect() as connection:
+                connection.execute("PRAGMA secure_delete=ON")
+                removed = connection.execute("DELETE FROM wave_activity" + suffix, parameters).rowcount
+                removed += connection.execute("DELETE FROM followups" + suffix, parameters).rowcount
+                connection.execute(
+                    "DELETE FROM activity_logs WHERE path=?" if parameters else "DELETE FROM activity_logs",
+                    parameters,
+                )
+                return removed
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot clear saved submission activity: {exc}") from exc
 
     @staticmethod
     def read_wave_activity(log_path, last=20):
@@ -388,7 +446,7 @@ class Session:
     def settle_wave(self, outcomes, *, activity=(), followups=()):
         """Commit outcomes, activity and confirmation details in one durable transaction.
 
-        Activity rows: (original, status, message, answers_json, log_path, form_url, title).
+        Activity rows: (original, status, message, answers_json or blank, log_path, form_url, title).
         Follow-up rows: (original, section, stage, block, log_path, title).
         """
         from collections.abc import Mapping
@@ -425,7 +483,7 @@ class Session:
                 or original not in settled
                 or status != statuses[settled[original]]
                 or not all(isinstance(value, str) for value in (message, answers, url, title))
-                or not isinstance(json.loads(answers), dict)
+                or (answers and not isinstance(json.loads(answers), dict))
             ):
                 raise ValueError("Submission activity does not match the settled response.")
             saved_activity.append(
