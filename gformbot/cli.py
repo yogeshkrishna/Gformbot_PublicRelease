@@ -57,6 +57,11 @@ _MEDIA_LINKS = "Show media links"
 _API_SETTINGS = "gformbot.api_settings"
 _PARALLEL_SUBMISSION = "gformbot.parallel_submission"
 _LOG_ANSWERS = "gformbot.log_answers"
+_STAR_PROMPT = "gformbot.star_prompt"
+_REPO_URL = "https://github.com/yogeshkrishna/Gformbot_PublicRelease"
+_STAR_MESSAGE = "| Make sure to star my repo and support me if you found it helpful!"
+_STAR_ACTION = "| Star GFormBot"
+_STAR_LINK = "here ↗"
 _SERIAL_MODE = "One at a time (safest, submits in order)"
 _PARALLEL_MODE = "Parallel (experimental, responses can arrive out of order)"
 _START_ACCENTS = {"quick": "#d3a6ff", "new": "#6bd8a2"}
@@ -145,7 +150,7 @@ def _ask_confirm(message, default=False, *, completed=False, highlight_suffix=No
         console.print("Enter yes or no.")
 
 
-def _ask_select(message, choices, default=None, *, media=None, links=None):
+def _ask_select(message, choices, default=None, *, media=None, star_prompt=False, links=None):
     if _INQUIRER:
         from InquirerPy import inquirer
 
@@ -161,10 +166,17 @@ def _ask_select(message, choices, default=None, *, media=None, links=None):
             _attach_media(prompt.application, media)
         if links and console.is_terminal and not console.legacy_windows:
             _attach_choice_links(prompt, links)
+        if star_prompt:
+            if console.is_terminal and not console.legacy_windows:
+                _attach_star_prompt(prompt.application)
+            else:
+                _print_star_prompt()
         value = run_prompt(prompt)
         if value is None:
             raise click.Abort()
         return value
+    if star_prompt:
+        _print_star_prompt()
     console.print(Text(message))
     for index, choice in enumerate(choices, 1):
         color = _START_ACCENTS.get(choice.value) if message == "Start" else None
@@ -195,6 +207,31 @@ def _print_banner():
         Panel.fit(
             f"[bold cyan]gformbot[/bold cyan] [dim]{__version__}[/dim]\nPrepare and submit Google Forms.",
             border_style="cyan",
+        )
+    )
+
+
+def _print_welcome():
+    message = Text.assemble(
+        ("First time? ", "bold"),
+        "Choose ",
+        ("Start a new form", f"bold {_START_ACCENTS['new']}"),
+        " and paste your public Google Form link.\n\n",
+        ("Feeling stuck? ", "bold"),
+        "Use ",
+        ("gformbot --help", "bold bright_cyan"),
+        " to figure your way out :)",
+    )
+    console.print(
+        Panel(
+            message,
+            title=Text("Welcome to GFormBot!", style="bold cyan"),
+            title_align="left",
+            subtitle=Text(__version__, style="dim"),
+            subtitle_align="right",
+            border_style="cyan",
+            padding=(1, 1),
+            width=80,
         )
     )
 
@@ -650,6 +687,37 @@ def _show_media_links(config):
             return
         if task in links and not _open_link(links[task]):
             _info("Could not open the browser. Choose Show URLs to copy.")
+
+
+def _attach_star_prompt(app):
+    from functools import partial
+
+    on_mouse, link_state = _prompt_links(app)
+    open_repo = partial(on_mouse, key=_REPO_URL, link=_REPO_URL)
+
+    def render():
+        hovered, launch_failed = link_state()
+        if launch_failed:
+            return [("", f"{_STAR_MESSAGE}\n{_STAR_ACTION} at {_REPO_URL}")]
+        style = "underline" if console.no_color else "fg:#6bd8a2 underline"
+        if hovered:
+            style += " reverse"
+        return [
+            ("", f"{_STAR_MESSAGE}\n{_STAR_ACTION} (", on_mouse),
+            (style, _STAR_LINK, open_repo),
+            ("", ")", on_mouse),
+        ]
+
+    _attach_prompt_header(app, render)
+
+
+def _print_star_prompt():
+    if not console.is_terminal or console.legacy_windows:
+        _info(f"{_STAR_MESSAGE}\n{_STAR_ACTION} at {_REPO_URL}")
+        return
+    message = Text(f"{_STAR_MESSAGE}\n{_STAR_ACTION} (", style="cyan")
+    message.append(_STAR_LINK, style=Style(underline=True, link=_REPO_URL))
+    console.print(message.append(")"))
 
 
 def _run_inspect(url, *, display=True):
@@ -1405,6 +1473,8 @@ def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=Fa
                 _info(f"Finished: {counts}.")
                 finished = True
             _finish_plan(path, config._plan_digest, keep_files=keep_files or finished is False)
+            if remaining:
+                _offer_star(config, len(answers), finished)
     except (OSError, ValueError) as exc:
         _info(f"Could not finish submission: {exc}")
         _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
@@ -1853,9 +1923,39 @@ def _random_answers(config):
     return rows
 
 
+def _first_use(marker_name):
+    from .previews import index_path
+
+    marker = index_path().with_name(marker_name)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch(exist_ok=False)
+    except OSError:
+        return False
+    return True
+
+
+def _offer_star(config, total, finished):
+    if (
+        _INQUIRER
+        and finished is True
+        and total == getattr(config, "_requested_count", total)
+        and _first_use("star-prompt-seen")
+    ):
+        ctx = click.get_current_context(silent=True)
+        if wizard_navigation.get() and ctx is not None:
+            ctx.meta[_STAR_PROMPT] = True
+        else:
+            _print_star_prompt()
+
+
 def _wizard():
-    _print_banner()
+    if _INQUIRER and _first_use("welcome-seen"):
+        _print_welcome()
+    else:
+        _print_banner()
     _info("Arrow keys to choose, Enter to select, Backspace twice to go back.")
+    ctx = click.get_current_context(silent=True)
     while True:
         choices = [
             _choice("quick", "Quick submit"),
@@ -1863,10 +1963,12 @@ def _wizard():
             _choice("saved", _CONTINUE_BATCHES),
         ]
         try:
+            options = {"star_prompt": True} if ctx and ctx.meta.pop(_STAR_PROMPT, False) else {}
             task = _ask_select(
                 "Start",
                 choices + [_choice("more", "More options"), _choice("exit", "Exit")],
                 default="new",
+                **options,
             )
             if task == "exit":
                 return
@@ -2272,6 +2374,8 @@ def generate(
             _remember_plan(path)
         finished = _run_submit(config, answers=remaining, compact=True)
         _finish_plan(path, config._plan_digest, keep_files=not owned or finished is False)
+    if remaining:
+        _offer_star(config, len(answers), finished)
     if _parallel_enabled() and finished is False:
         raise click.ClickException(f"Some responses need attention. Open {_CONTINUE_BATCHES} from Start.")
 

@@ -231,26 +231,35 @@ def test_leaving_form_cancels_discovery_without_waiting(monkeypatch, outcome):
     assert events == ["closed"]
 
 
-def test_inspection_discovery_lives_until_the_next_menu_selection(monkeypatch):
+def test_viewing_questions_in_new_form_keeps_media_discovery_running(monkeypatch):
     events = []
     config = config_from_schema(media_form())
     config._media_discovery = SimpleNamespace(
         snapshot=lambda: ({}, False), close=lambda: events.append("closed")
     )
-    selections = iter(["inspect", "back"])
 
-    def choose(*args, **kwargs):
-        assert not events
-        choice = next(selections)
-        if choice == "back":
-            assert kwargs["media"] is config
-        return choice
+    def url():
+        if events:
+            assert events == ["questions", "closed"]
+            raise KeyboardInterrupt
+        return URL
+
+    def choose(message, choices, **kwargs):
+        assert message == "Where should the answers come from?"
+        assert kwargs["media"] is config
+        assert any(choice.value == "inspect" for choice in choices)
+        if events:
+            assert events == ["questions"]
+            raise cli.PromptBack
+        return "inspect"
 
     monkeypatch.setattr(cli, "_ask_select", choose)
-    monkeypatch.setattr(cli, "_url_prompt", lambda: URL)
+    monkeypatch.setattr(cli, "_url_prompt", url)
     monkeypatch.setattr(cli, "_run_inspect", lambda url: config)
-    cli._more_options()
-    assert events == ["closed"]
+    monkeypatch.setattr(cli, "_show_form", lambda inspected: events.append("questions"))
+    with pytest.raises(KeyboardInterrupt):
+        cli._new_batch_wizard()
+    assert events == ["questions", "closed"]
 
 
 def test_answer_source_shows_media_in_the_prompt_without_opening_a_browser(monkeypatch):
@@ -318,10 +327,12 @@ def test_terminal_media_table_updates_partial_links_and_keeps_the_direct_targets
     assert "Unavailable" in display()
 
 
-def test_terminal_media_link_highlights_on_hover_and_opens_on_plain_click(monkeypatch):
+@pytest.mark.parametrize("surface", ["media", "media menu", "star"])
+def test_terminal_link_highlights_on_hover_and_opens_on_plain_click(monkeypatch, surface):
     import asyncio
 
-    from prompt_toolkit.application import Application, set_app
+    from InquirerPy import inquirer
+    from prompt_toolkit.application import Application, create_app_session, set_app
     from prompt_toolkit.data_structures import Point
     from prompt_toolkit.input import DummyInput
     from prompt_toolkit.layout import Layout, Window
@@ -341,13 +352,30 @@ def test_terminal_media_link_highlights_on_hover_and_opens_on_plain_click(monkey
         return 0
 
     monkeypatch.setattr(cli.click, "launch", launch)
-    app = Application(layout=Layout(Window()), input=DummyInput(), output=DummyOutput())
-    cli._attach_media(app, config)
-    (control,) = (
-        window.content
-        for window in app.layout.find_all_windows()
-        if isinstance(window.content, FormattedTextControl)
-    )
+    if surface == "media menu":
+        link_text, caption_text = "Open image · Photo", "Back"
+        with create_app_session(input=DummyInput(), output=DummyOutput()):
+            prompt = inquirer.select(
+                message="Media links",
+                choices=[{"name": link_text, "value": "photo"}, {"name": caption_text, "value": "back"}],
+                default="back",
+            )
+        cli._attach_choice_links(prompt, {"photo": url})
+        app, control = prompt.application, prompt.content_control
+    else:
+        app = Application(layout=Layout(Window()), input=DummyInput(), output=DummyOutput())
+        if surface == "media":
+            cli._attach_media(app, config)
+            link_text, caption_text = "Open image", "Photo"
+        else:
+            cli._attach_star_prompt(app)
+            url = "https://github.com/yogeshkrishna/Gformbot_PublicRelease"
+            link_text, caption_text = "here ↗", "Star GFormBot"
+        (control,) = (
+            window.content
+            for window in app.layout.find_all_windows()
+            if isinstance(window.content, FormattedTextControl)
+        )
     assert app.renderer.mouse_support()
 
     def fragment_at(label):
@@ -366,13 +394,13 @@ def test_terminal_media_link_highlights_on_hover_and_opens_on_plain_click(monkey
 
     async def interact():
         with set_app(app):
-            link, style = fragment_at("Open image")
+            link, style = fragment_at(link_text)
             assert "reverse" not in style
             mouse(link, MouseEventType.MOUSE_MOVE)
-            assert "reverse" in fragment_at("Open image")[1]
-            caption, _ = fragment_at("Photo")
+            assert "reverse" in fragment_at(link_text)[1]
+            caption, _ = fragment_at(caption_text)
             mouse(caption, MouseEventType.MOUSE_MOVE)
-            assert "reverse" not in fragment_at("Open image")[1]
+            assert "reverse" not in fragment_at(link_text)[1]
 
             mouse(link, MouseEventType.MOUSE_DOWN, MouseButton.LEFT)
             mouse(caption, MouseEventType.MOUSE_UP, MouseButton.LEFT)
@@ -385,6 +413,28 @@ def test_terminal_media_link_highlights_on_hover_and_opens_on_plain_click(monkey
 
     asyncio.run(interact())
     assert launched == [url]
+
+
+def test_media_menu_can_open_with_enter_or_show_the_url(monkeypatch, capsys):
+    url = "https://docs.google.com/forms-images-rt/public-image"
+    config = SimpleNamespace(
+        media=[{"key": "photo", "kind": "image", "caption": "Photo", "page": 1}],
+        _media_links={"photo": url},
+    )
+    selections = iter(("photo", "copy"))
+    launched = []
+
+    def choose(message, choices, *, default, links):
+        assert message == "Media links" and default == "back"
+        assert [choice.name for choice in choices] == ["Open image · Photo", "Show URLs to copy", "Back"]
+        assert links == {"photo": url}
+        return next(selections)
+
+    monkeypatch.setattr(cli, "_ask_select", choose)
+    monkeypatch.setattr(cli.click, "launch", lambda url: launched.append(url) or 0)
+    cli._show_media_links(config)
+    assert launched == [url]
+    assert url in capsys.readouterr().out.replace("\n", "").replace(" ", "")
 
 
 def test_generation_only_sends_media_facts_the_user_included_in_instructions(monkeypatch):
