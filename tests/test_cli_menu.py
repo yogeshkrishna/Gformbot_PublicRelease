@@ -1,9 +1,11 @@
 """The start menu opens ready and interrupted saved batches."""
 
 import json
+from io import StringIO
 
 import pytest
 from click.testing import CliRunner
+from rich.console import Console
 
 from gformbot import cli, previews
 from gformbot.config import QuestionConfig, RunConfig
@@ -45,6 +47,43 @@ def test_start_menu_offers_continue_batches_for_unstarted_answers(batch_files, m
     )
     cli._wizard()
     assert seen == ["Quick submit", "Start a new form", "Continue batches", "More options", "Exit"]
+
+
+def test_welcome_is_shown_once_for_interactive_wizard_launches(monkeypatch):
+    output = StringIO()
+    terminal = Console(file=output, width=52, record=True, legacy_windows=False)
+    monkeypatch.setattr(cli, "console", terminal)
+    monkeypatch.setattr(cli, "_ask_select", lambda *args, **kwargs: "exit")
+
+    monkeypatch.setattr(cli, "_INQUIRER", False)
+    cli._wizard()
+    assert "Welcome to GFormBot!" not in terminal.export_text()
+
+    monkeypatch.setattr(cli, "_INQUIRER", True)
+    cli._wizard()
+    welcome = terminal.export_text()
+    assert "╭─ Welcome to GFormBot!" in welcome
+    body = " ".join(line.strip(" │") for line in welcome.splitlines() if line.startswith("│"))
+    assert "First time? Choose Start a new form and paste your public Google Form link." in body
+    assert "Feeling stuck? Use gformbot --help to figure your way out :)" in body
+    assert all(len(line) <= 52 for line in welcome.splitlines())
+    cli._wizard()
+    assert "Welcome to GFormBot!" not in terminal.export_text()
+
+
+def test_star_suggestion_is_only_shown_after_first_complete_batch(monkeypatch):
+    shown = []
+    monkeypatch.setattr(cli, "_INQUIRER", True)
+    monkeypatch.setattr(cli, "_print_star_prompt", lambda: shown.append(True))
+    config = RunConfig("https://docs.google.com/forms/d/e/test/viewform")
+    config._requested_count = 2
+
+    cli._offer_star(config, 2, False)
+    cli._offer_star(config, 1, True)
+    assert shown == []
+    cli._offer_star(config, 2, True)
+    cli._offer_star(config, 2, True)
+    assert shown == [True]
 
 
 @pytest.mark.parametrize(
@@ -119,9 +158,73 @@ def test_prepared_answers_remain_available_in_continue_batches(batch_files, monk
     assert selected.answers == [{1: "Exact answer 0"}, {1: "Exact answer 1"}]
 
 
-def test_more_options_contains_inspection_setup_and_back(monkeypatch):
+def test_clear_saved_batches_deletes_the_prepared_plans_shown(batch_files, monkeypatch, capsys):
+    plans = [batch_files(count=2), batch_files(count=2, state="uncertain")]
+    recovery = Journal(batch_id(json.loads(plans[1].read_bytes())))
+    selections = iter(["clear", "clear", "clear", "back"])
+    confirmations = iter([False, True, True])
+    expected_counts = iter([2, 2, 0, 0])
+
+    def choose(message, choices, default=None):
+        selection = next(selections)
+        assert message == "Continue batches" and selection in [option.value for option in choices]
+        assert sum(isinstance(option.value, cli.SavedPreview) for option in choices) == next(expected_counts)
+        return selection
+
+    monkeypatch.setattr(cli, "_ask_select", choose)
+    monkeypatch.setattr(cli, "_ask_confirm", lambda *a, **kw: next(confirmations))
+    assert cli._select_saved_preview() is None
+    assert not any(path.exists() for path in plans)
+    assert recovery.states() == {1: "uncertain"}
+    assert cli._saved_batches() == ([], 0)
+    output = capsys.readouterr().out
+    assert "Deleted 2 saved files." in output
+    assert "Deleted 0" not in output
+    assert "Nothing to clear." in output
+
+
+def test_clear_saved_batches_leaves_changed_plans_listed(batch_files, monkeypatch, capsys):
+    path = batch_files(count=2)
+    actions = iter(["clear", "back"])
+
+    def confirm(message):
+        path.write_bytes(path.read_bytes() + b"\n")
+        return True
+
+    def choose(message, choices, **kwargs):
+        assert any(isinstance(choice.value, cli.SavedPreview) for choice in choices)
+        return next(actions)
+
+    monkeypatch.setattr(cli, "_ask_select", choose)
+    monkeypatch.setattr(cli, "_ask_confirm", confirm)
+    assert cli._select_saved_preview() is None
+    assert path.exists()
+    assert "Kept 1 file" in capsys.readouterr().out
+
+
+def test_clear_saved_batches_is_offered_when_only_unreadable_files_remain(
+    batch_files, tmp_path, monkeypatch, capsys
+):
+    broken = tmp_path / "gformbot-responses-unreadable.json"
+    broken.write_text("{broken", encoding="utf-8")
+    actions = iter(["clear", "back"])
+
+    def choose(message, choices, default=None):
+        assert message == "Continue batches"
+        assert [choice.value for choice in choices] == ["clear", "refresh", "back"]
+        assert default == "back"
+        return next(actions)
+
+    monkeypatch.setattr(cli, "_ask_select", choose)
+    monkeypatch.setattr(cli, "_ask_confirm", lambda message: True)
+    assert cli._select_saved_preview() is None
+    assert "unreadable" in capsys.readouterr().out
+    assert broken.read_text(encoding="utf-8") == "{broken"
+
+
+def test_more_options_contains_setup_activity_feedback_and_back(monkeypatch):
     choices_seen, calls = [], []
-    selections = iter(["more", "inspect", "doctor", "back", "exit"])
+    selections = iter(["more", "doctor", "feedback", "back", "exit"])
 
     def choose(message, choices, **kw):
         choices_seen.append((message, [choice.name for choice in choices]))
@@ -129,18 +232,45 @@ def test_more_options_contains_inspection_setup_and_back(monkeypatch):
 
     monkeypatch.setattr(cli, "_saved_batches", lambda **kw: ([], 0))
     monkeypatch.setattr(cli, "_ask_select", choose)
-    monkeypatch.setattr(cli, "_url_prompt", lambda: "FORM_URL")
-    monkeypatch.setattr(cli, "_run_inspect", lambda url: calls.append(("inspect", url)))
     monkeypatch.setattr(cli, "_check_setup", lambda: calls.append(("doctor",)))
+    monkeypatch.setattr(cli, "_send_feedback", lambda: calls.append(("feedback",)))
     cli._wizard()
     assert choices_seen[1] == (
         "More options",
-        ["View a form's questions", "Check setup", "View recent activity", "Back"],
+        ["Check setup", "View recent activity", "Send feedback", "Back"],
     )
-    assert calls == [("inspect", "FORM_URL"), ("doctor",)]
+    assert calls == [("doctor",), ("feedback",)]
 
 
-def test_submission_mode_applies_to_wizard_runs_until_exit(batch_files, monkeypatch):
+def test_recent_activity_shows_summary_and_returns_to_more_options(monkeypatch, tmp_path, capsys):
+    from gformbot.logger import log_result
+
+    monkeypatch.chdir(tmp_path)
+    log_result(
+        "gformbot-runs.csv",
+        1,
+        {1: "Full answer"},
+        True,
+        "Submitted",
+        form_title="Activity fixture",
+    )
+    menus = []
+
+    def choose(message, choices, **options):
+        assert message == "More options"
+        menus.append(message)
+        return "activity" if len(menus) == 1 else "back"
+
+    monkeypatch.setattr(cli, "_ask_select", choose)
+    cli._more_options()
+
+    assert len(menus) == 2
+    output = capsys.readouterr().out
+    assert "Recent activity" in output and "Activity fixture" in output and "Success" in output
+    assert "Full answer" not in output
+
+
+def test_submission_mode_is_remembered_until_changed(batch_files, monkeypatch):
     from gformbot.artifacts import digest
     from gformbot.execution import Runner
     from gformbot.state import Session
@@ -155,13 +285,6 @@ def test_submission_mode_applies_to_wizard_runs_until_exit(batch_files, monkeypa
             "back",
             "back",
             "quick",
-            "more",
-            "doctor",
-            "submission",
-            "serial",
-            "back",
-            "back",
-            "quick",
             "exit",
         ]
     )
@@ -170,6 +293,12 @@ def test_submission_mode_applies_to_wizard_runs_until_exit(batch_files, monkeypa
     def choose(message, options, **kwargs):
         choice = next(choices)
         assert choice in {option.value for option in options}, message
+        if message == "Check setup":
+            assert options[0].value == kwargs.get("default") == "submission"
+        if message == "Submission mode":
+            assert options[0].name == "One at a time (safest, submits in order)"
+            assert options[1].name == "Parallel (experimental, responses can arrive out of order)"
+            assert kwargs["default"] == "parallel"
         return choice
 
     def submit():
@@ -192,13 +321,41 @@ def test_submission_mode_applies_to_wizard_runs_until_exit(batch_files, monkeypa
     runner = CliRunner()
     result = runner.invoke(cli.cli)
     assert result.exit_code == 0, result.exception
-    rows = [line for line in result.output.splitlines() if "Submission mode" in line]
-    assert sum("One at a time" in line for line in rows) == 2
-    assert sum("Parallel (experimental)" in line for line in rows) == 2
+    assert "until you exit" not in result.output
+    result = runner.invoke(cli.cli, ["doctor"])
+    assert result.exit_code == 0
+    assert "Parallel (experimental" in result.output
+    choices = iter(
+        [
+            "quick",
+            "more",
+            "doctor",
+            "submission",
+            "serial",
+            "back",
+            "back",
+            "quick",
+            "exit",
+        ]
+    )
+    result = runner.invoke(cli.cli)
+    assert result.exit_code == 0, result.exception
     choices = iter(["quick", "exit"])
     result = runner.invoke(cli.cli)
     assert result.exit_code == 0, result.exception
-    assert selected == [{"parallel": True, "preview": None}, {}, {}]
+    assert selected == [{"parallel": True, "preview": None}] * 2 + [{}, {}]
+
+
+@pytest.mark.parametrize("payload", ['{"mode": "unknown"}', "{"])
+def test_invalid_submission_preference_falls_back_to_serial(payload):
+    path = previews.index_path().with_name("submission-mode.json")
+    path.parent.mkdir(parents=True)
+    path.write_text(payload, encoding="utf-8")
+
+    result = CliRunner().invoke(cli.cli, ["doctor"])
+
+    assert result.exit_code == 0
+    assert "One at a time" in result.output
 
 
 def test_old_ai_jobs_are_not_listed_by_preview(tmp_path, monkeypatch):
@@ -230,7 +387,7 @@ def test_quick_submit_backtracks_between_fields_before_submitting(monkeypatch):
     monkeypatch.setattr(
         cli,
         "_prepare_ai_answers",
-        lambda config, reference, instructions: (
+        lambda config, reference, instructions, **options: (
             submitted.append((config.count, reference, instructions)) or answers
         ),
     )
@@ -277,6 +434,112 @@ def test_menu_pointer_uses_plain_ascii(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("platform", "display", "command"),
+    [
+        ("darwin", None, ("pbpaste",)),
+        ("linux", "WAYLAND_DISPLAY", ("wl-paste", "--no-newline")),
+        ("linux", "DISPLAY", ("xclip", "-selection", "clipboard", "-out")),
+    ],
+)
+def test_clipboard_reads_a_form_link_from_the_desktop(monkeypatch, platform, display, command):
+    link = "https://docs.google.com/forms/d/e/example/viewform?usp=sharing"
+    monkeypatch.setattr(cli.sys, "platform", platform)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    if display:
+        monkeypatch.setenv(display, "test-display")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: name)
+    monkeypatch.setitem(cli.sys.modules, "pyperclip", None)
+
+    def read(args, **options):
+        assert tuple(args) == command
+        assert options["timeout"] <= 0.5
+        return cli.subprocess.CompletedProcess(args, 0, f"{link}\n")
+
+    monkeypatch.setattr(cli.subprocess, "run", read)
+    assert cli._clipboard_url() == link
+
+
+def test_linux_clipboard_falls_back_if_wayland_read_fails(monkeypatch):
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "test-wayland")
+    monkeypatch.setenv("DISPLAY", "test-x11")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None if name == "xclip" else name)
+    readers = []
+
+    def read(args, **options):
+        readers.append(args[0])
+        if args[0] == "wl-paste":
+            raise cli.subprocess.TimeoutExpired(args, options["timeout"])
+        return cli.subprocess.CompletedProcess(args, 0, "https://forms.gle/clipboard")
+
+    monkeypatch.setattr(cli.subprocess, "run", read)
+    assert cli._clipboard_url() == "https://forms.gle/clipboard"
+    assert readers == ["wl-paste", "xsel"]
+
+
+def test_headless_linux_does_not_launch_clipboard_commands(monkeypatch):
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(cli.shutil, "which", lambda *_: pytest.fail("Unexpected clipboard lookup."))
+    assert cli._clipboard_url() is None
+
+
+def test_noninteractive_url_prompt_does_not_read_the_clipboard(monkeypatch):
+    link = "https://forms.gle/typed"
+    monkeypatch.setattr(cli, "_INQUIRER", False)
+    monkeypatch.setattr(cli, "_clipboard_url", lambda: pytest.fail("Unexpected clipboard access."))
+    monkeypatch.setattr(cli, "_ask_text", lambda *a, **kw: link)
+    assert cli._url_prompt() == link
+
+
+def test_back_after_declining_clipboard_returns_to_previous_step(monkeypatch):
+    confirmations = []
+    monkeypatch.setattr(cli, "_INQUIRER", True)
+    monkeypatch.setattr(cli, "_clipboard_url", lambda: "https://forms.gle/clipboard")
+
+    def decline(*args, **kwargs):
+        assert not confirmations, "Back must not reopen a declined clipboard confirmation."
+        confirmations.append(True)
+        return False
+
+    def go_back(*args, **kwargs):
+        raise cli.PromptBack
+
+    monkeypatch.setattr(cli, "_ask_confirm", decline)
+    monkeypatch.setattr(cli, "_ask_text", go_back)
+    with pytest.raises(cli.PromptBack):
+        cli._url_prompt()
+
+
+def test_csv_clipboard_only_returns_an_existing_csv_path(monkeypatch, tmp_path):
+    csv = tmp_path / "answer sheet.CSV"
+    csv.write_text("Q1\nExample\n", encoding="utf-8")
+    directory = tmp_path / "directory.csv"
+    directory.mkdir()
+    inputs = [
+        (f'"{csv}"\n', str(csv.resolve())),
+        (str(directory), None),
+        (str(tmp_path / "missing.csv"), None),
+        ("https://example.invalid/answers.csv", None),
+        (f"{csv}\nAnother line", None),
+    ]
+    for clipboard, expected in inputs:
+        monkeypatch.setattr(cli, "_clipboard_text", lambda value=clipboard: value)
+        assert cli._clipboard_csv() == expected
+
+
+@pytest.mark.skipif(cli.os.name == "nt", reason="Finder drag-and-drop uses POSIX path escapes.")
+def test_csv_clipboard_accepts_a_shell_escaped_path(monkeypatch, tmp_path):
+    path = tmp_path / "résumé data.csv"
+    path.touch()
+    monkeypatch.setattr(cli, "_clipboard_text", lambda: str(path).replace(" ", r"\ "))
+    assert cli._clipboard_csv() == str(path.resolve())
+
+
+@pytest.mark.parametrize("kind", ["form", "csv"])
+@pytest.mark.parametrize(
     ("already_copied", "already_typing", "decision", "text_prompt_count"),
     [
         (False, False, "\r", 1),
@@ -287,8 +550,8 @@ def test_menu_pointer_uses_plain_ascii(monkeypatch):
     ],
     ids=["late-copy-default-yes", "late-copy-decline", "typing", "preloaded-yes", "preloaded-decline"],
 )
-def test_clipboard_form_url_requires_confirmation(
-    monkeypatch, already_copied, already_typing, decision, text_prompt_count
+def test_clipboard_input_requires_confirmation(
+    monkeypatch, tmp_path, kind, already_copied, already_typing, decision, text_prompt_count
 ):
     from asyncio import sleep
 
@@ -297,9 +560,23 @@ def test_clipboard_form_url_requires_confirmation(
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
-    clipboard_link = "https://forms.gle/clipboard"
-    typed_link = "https://forms.gle/typed"
-    copied = clipboard_link if already_copied else None
+    if kind == "csv":
+        from gformbot import file_picker
+
+        clipboard_value = tmp_path / "clipboard résumé.CSV"
+        typed_value = tmp_path / "typed.csv"
+        for path in (clipboard_value, typed_value):
+            path.write_text("Q1\nExample\n", encoding="utf-8")
+        clipboard_text = f'"{clipboard_value}"'
+        confirmation = "Use the CSV path in your clipboard?"
+        ask = cli._select_csv
+        monkeypatch.setattr(file_picker, "available", lambda: False)
+    else:
+        clipboard_value = clipboard_text = "https://forms.gle/clipboard"
+        typed_value = "https://forms.gle/typed"
+        confirmation = "Use the form URL in your clipboard?"
+        ask = cli._url_prompt
+    copied = clipboard_text if already_copied else ""
     text, confirm = inquirer.text, inquirer.confirm
     run_prompt = cli.run_prompt
     opened = []
@@ -310,14 +587,14 @@ def test_clipboard_form_url_requires_confirmation(
     def check_prompt(prompt, **kwargs):
         if isinstance(prompt, confirm):
             fragments = prompt._session.message()
-            assert ("class:input", clipboard_link) in fragments
-            assert ("class:question", " Use the form URL in your clipboard? ") in fragments
+            assert ("class:input", str(clipboard_value)) in fragments
+            assert ("class:question", f" {confirmation} ") in fragments
             assert any(style == "class:instruction" and "(Y/n)" in label for style, label in fragments)
         return run_prompt(prompt, **kwargs)
 
     monkeypatch.setattr(cli, "run_prompt", check_prompt)
     monkeypatch.setattr(output, "create_output", DummyOutput)
-    monkeypatch.setattr(cli, "_clipboard_url", lambda: copied)
+    monkeypatch.setattr(cli, "_clipboard_text", lambda: copied)
 
     with create_pipe_input() as pipe:
 
@@ -331,13 +608,13 @@ def test_clipboard_form_url_requires_confirmation(
                 nonlocal copied
                 buffer = session.default_buffer
                 if already_typing:
-                    buffer.insert_text(typed_link)
-                copied = clipboard_link
+                    buffer.insert_text(str(typed_value))
+                copied = clipboard_text
                 # The watcher should end the empty prompt before fallback typing.
                 # Keeping the same clipboard on the second prompt tests decline.
                 await sleep(0.8)
                 if not buffer.text:
-                    buffer.insert_text(typed_link)
+                    buffer.insert_text(str(typed_value))
                 pipe.send_text("\r")
 
             session.app.pre_run_callables.append(lambda: session.app.create_background_task(copy_then_type()))
@@ -347,13 +624,13 @@ def test_clipboard_form_url_requires_confirmation(
             offered.append(kwargs["message"])
             assert len(offered) == 1 and decision is not None
             assert kwargs["default"] is True
-            assert clipboard_link in kwargs["message"]
+            assert str(clipboard_value) in kwargs["message"]
             pipe.send_text(decision)
             return confirm(**kwargs, input=pipe, output=DummyOutput())
 
         monkeypatch.setattr(inquirer, "text", open_text)
         monkeypatch.setattr(inquirer, "confirm", open_confirm)
-        assert cli._url_prompt() == (clipboard_link if decision == "\r" else typed_link)
+        assert ask() == (clipboard_value if decision == "\r" else typed_value)
     assert len(opened) == text_prompt_count
     assert bool(offered) == (decision is not None)
 

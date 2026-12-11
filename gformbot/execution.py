@@ -40,7 +40,7 @@ class Runner:
         log_result(
             self.config.log_file,
             self.original(index),
-            self.answers[index - 1],
+            self.answers[index - 1] if getattr(self.config, "_log_answers", False) else None,
             ok,
             message,
             form_title=self.config.form_title,
@@ -66,6 +66,7 @@ class Runner:
 
                 return run_wave(self, preview=preview)
             self.validate_answers()
+            self.followups.journal.register_activity_log(c.log_file)
             return self._http(compact=compact)
         finally:
             self.followups.show(self.ui)
@@ -102,6 +103,13 @@ class Runner:
         finally:
             save_observations()
 
+    def _batch_counts(self, completed):
+        if self.session:
+            return submission_counts(
+                self.config, len(self.session.confirmed), len(self.session.payload["responses"])
+            )
+        return submission_counts(self.config, completed, len(self.answers))
+
     def _http(self, *, compact=False):
         from .access import SubmissionRejectedError, SubmissionUncertainError
         from .config import clean_path
@@ -116,6 +124,7 @@ class Runner:
             c._plan_digest = self.session.digest
         with Client(c) as client:
             for index, answer in enumerate(self.answers, 1):
+                original = self.original(index)
                 try:
                     try:
                         ok, message = self._submit_one(client, index, answer)
@@ -126,27 +135,42 @@ class Runner:
                             self.session.failed(index, uncertain=True)
                         self.log(index, False, str(exc), uncertain=True)
                         raise ValueError(
-                            f"Response {self.original(index)} is uncertain. Check the form before retrying: {exc}"
+                            f"Response {original} is uncertain. Check the form before retrying: {exc}"
                         ) from exc
                     except SubmissionRejectedError as exc:
                         if self.session:
                             self.session.failed(index, uncertain=False)
                         self.log(index, False, str(exc))
-                        raise ValueError(f"Response {self.original(index)} was rejected: {exc}") from exc
-                    if self.session:
-                        self.session.confirm(index)
-                        c._plan_digest = self.session.digest
-                    completed += 1
-                    self.log(index, True, message)
-                    ui._info(f"[{completed}/{len(self.answers)}] Response {self.original(index)} submitted")
-                    if index < len(self.answers) and c.max_delay:
-                        time.sleep(random.uniform(c.min_delay, c.max_delay))
+                        raise ValueError(f"Response {original} was rejected: {exc}") from exc
                 except Exception as exc:
                     raise ValueError(
-                        f"Response {self.original(index)} failed after {completed}/{len(self.answers)} submitted: {exc}"
+                        f"Response {original} failed after {completed}/{len(self.answers)} submitted: {exc}"
                     ) from exc
-        prepared = len(self.session.payload["responses"]) if self.session else len(self.answers)
-        confirmed = len(self.session.confirmed) if self.session else completed
-        counts = submission_counts(c, confirmed, prepared)
-        ui._info(f"Finished: {counts}. Log: {clean_path(c.log_file).resolve()}")
+
+                if self.session:
+                    try:
+                        self.session.confirm(index)
+                    except Exception as exc:
+                        if original in self.session.confirmed:
+                            raise ValueError(
+                                f"Response {original} submitted and recorded. Could not save the batch file: "
+                                f"{exc}. Stopped with {self._batch_counts(completed)}."
+                            ) from exc
+                        raise ValueError(
+                            f"Google accepted response {original}. Could not record the confirmation in the "
+                            f"journal: {exc}. Check the form before retrying."
+                        ) from exc
+                    c._plan_digest = self.session.digest
+                completed += 1
+                try:
+                    self.log(index, True, message)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Response {original} submitted. Could not save the activity log: {exc}. "
+                        f"Stopped with {self._batch_counts(completed)}."
+                    ) from exc
+                ui._info(f"[{completed}/{len(self.answers)}] Response {original} submitted")
+                if index < len(self.answers) and c.max_delay:
+                    time.sleep(random.uniform(c.min_delay, c.max_delay))
+        ui._info(f"Finished: {self._batch_counts(completed)}. Log: {clean_path(c.log_file).resolve()}")
         return True

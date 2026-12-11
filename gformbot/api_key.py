@@ -24,10 +24,6 @@ class ApiKey:
             return {"Authorization": f"Bearer {self._value}", "anthropic-version": "2026-10-21"}
         return {"Authorization": f"Bearer {self._value}"}
 
-    def for_storage(self):
-        """Reveal only for an explicitly requested secure-store write."""
-        return self._value
-
     def guard(self, text):
         # The engine decodes JSON records before saving them. Check escaped credentials as well.
         decoded = _ESCAPED_ASCII.sub(lambda match: chr(int(match[1], 16)), text).replace(r"\/", "/")

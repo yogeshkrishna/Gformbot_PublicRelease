@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gformbot"
-version = "0.4.6"
+version = "0.4.7"
 description = "Generate, prepare, and submit Google Forms responses with ChatGPT or supplied data."
 readme = "README.md"
 license = "Apache-2.0 AND MIT"
@@ -32,11 +32,12 @@ dependencies = [
     "InquirerPy>=0.3.4,<0.4",
     "certifi>=2026.2.25",
     "urllib3>=2.6.3,<3",
+    "jeepney>=0.9,<1; sys_platform == 'linux'",
+    "pyperclip; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
-clipboard = ["pyperclip"]
-vault = ["keyring>=25.7,<26; sys_platform == 'win32'"]
+clipboard = []
 dev = [
     "pytest",
     "build",

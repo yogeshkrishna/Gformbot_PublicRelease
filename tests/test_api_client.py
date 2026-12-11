@@ -6,7 +6,7 @@ from io import BytesIO
 import pytest
 from click.testing import CliRunner
 
-from gformbot import api_client, api_vault, chatgpt_http, cli, previews
+from gformbot import api_catalog, api_client, chatgpt_http, cli, previews
 from gformbot.ai_draft import Draft
 from gformbot.api_key import ApiKey
 from gformbot.api_options import ApiOptions
@@ -201,7 +201,7 @@ def test_custom_api_setup_retries_each_field_and_confirms_destination(monkeypatc
             ("Reasoning level", "HIGH"),
         ]
     )
-    auth = []
+    events = []
 
     def text(prompt, default):
         expected, value = next(fields)
@@ -210,99 +210,232 @@ def test_custom_api_setup_retries_each_field_and_confirms_destination(monkeypatc
 
     def consent(prompt):
         assert "models.example.test" in prompt
+        events.append("consent")
         return confirm
 
     def key(previous):
         assert previous is None
-        auth.append(True)
+        events.append("key")
         return ApiKey(TOKEN)
 
-    monkeypatch.setattr(cli, "_ask_select", lambda *a, **kw: "custom")
+    def select(message, options, **_):
+        if message == "API provider":
+            return "custom"
+        if message == "Model":
+            return next(option.value for option in options if option.name == "Enter a model ID manually")
+        assert message == "Reasoning level"
+        return "advanced"
+
+    monkeypatch.setattr(cli, "_ask_select", select)
     monkeypatch.setattr(cli, "_ask_text", text)
     monkeypatch.setattr(cli, "_ask_confirm", consent)
     monkeypatch.setattr(cli, "_read_api_key", key)
+    monkeypatch.setattr(api_catalog, "discover_models", lambda *args: {})
+    monkeypatch.setattr(api_catalog, "reasoning_levels", lambda *args: ())
     result = cli._choose_api(None, None)
-    assert bool(auth) is confirm
+    assert events == (["consent", "key"] if confirm else ["consent"])
     if confirm:
         assert result[0] == ApiOptions("custom", "new/test-model", "high", endpoint)
     else:
         assert result is None
     output = capsys.readouterr().out
     assert "Enter a full HTTPS API endpoint" in output
-    assert "Enter a valid model" in output
-    assert "Enter a reasoning level such as" in output
+    if confirm:
+        assert "Enter a valid model" in output
+        assert "Enter a reasoning level such as" in output
     assert TOKEN not in output
 
 
-def test_doctor_starts_with_builtin_generation():
+def test_api_setup_discovers_models_after_hidden_key_and_preselects_recommendation(monkeypatch, capsys):
+    key = ApiKey(TOKEN)
+    models = {"fixture/recommended": ("low", "medium", "high"), "fixture/other": ()}
+    recommended = next(iter(models))
+    events = []
+
+    def read_key(previous):
+        assert previous is None
+        events.append("key")
+        return key
+
+    def discover(provider, endpoint, supplied):
+        assert (provider, endpoint, supplied) == ("openai", "", key)
+        output = capsys.readouterr().out
+        assert "Checking available models..." in output and TOKEN not in output
+        events.append("catalog")
+        return models
+
+    def select(message, options, default=None):
+        events.append(message)
+        match message:
+            case "API provider":
+                return "openai"
+            case "Model":
+                assert [option.value for option in options[:2]] == list(models)
+                assert "(recommended)" in options[0].name
+                assert default == recommended
+                return default
+            case "Reasoning level":
+                output = capsys.readouterr().out
+                assert "Checking available reasoning levels..." in output and TOKEN not in output
+                assert [option.value for option in options[:4]] == ["default", "low", "medium", "high"]
+                assert default == "default"
+                return "medium"
+        pytest.fail(f"Unexpected menu: {message}")
+
+    monkeypatch.setattr(cli, "_read_api_key", read_key)
+    monkeypatch.setattr(cli, "_ask_select", select)
+    monkeypatch.setattr(api_catalog, "discover_models", discover)
+    monkeypatch.setattr(
+        api_catalog, "reasoning_levels", lambda *args: pytest.fail("Catalog levels should be used.")
+    )
+
+    assert cli._choose_api(None, None) == (ApiOptions("openai", recommended, "medium"), key)
+    assert events == ["API provider", "key", "catalog", "Model", "Reasoning level"]
+    assert TOKEN not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status", [401, 503])
+def test_api_setup_handles_catalog_failures_without_sending_a_generation_request(monkeypatch, status):
+    key = ApiKey(TOKEN)
+
+    def discover(*args):
+        raise api_catalog.CatalogError("Catalog request failed.", status=status)
+
+    def select(message, options, **_):
+        if message == "API provider":
+            return "openai"
+        assert message == "Reasoning level" and status == 503
+        return "default"
+
+    def field(*_):
+        assert status == 503
+        return "fixture/manual-model"
+
+    monkeypatch.setattr(cli, "_read_api_key", lambda _: key)
+    monkeypatch.setattr(cli, "_ask_select", select)
+    monkeypatch.setattr(cli, "_ask_text", field)
+    monkeypatch.setattr(api_catalog, "discover_models", discover)
+    monkeypatch.setattr(api_catalog, "reasoning_levels", lambda *args: ())
+
+    result = cli._choose_api(None, None)
+    assert result == ((ApiOptions("openai", "fixture/manual-model"), key) if status == 503 else None)
+
+
+def test_doctor_starts_with_builtin_generation(generation_workspace):
     result = CliRunner().invoke(cli.cli, ["doctor", "--check"])
     assert result.exit_code == 0, result.output
     assert "ChatGPT guest" in result.output and "API key" in result.output and "None" in result.output
 
 
-def test_check_setup_remembers_reuses_and_forgets_key_across_sessions(monkeypatch, tmp_path):
-    class Vault:
-        stored = None
-
-        def load(self, options):
-            assert options == PROFILE
-            return self.stored
-
-        def save(self, options, key):
-            assert options == PROFILE
-            self.stored = key
-
-        def forget(self, options):
-            assert options == PROFILE
-            self.stored = None
-
-    vault = Vault()
-    monkeypatch.setattr(api_vault, "open_vault", lambda: vault)
-    monkeypatch.setattr(api_vault, "index_path", lambda: tmp_path / "index.json")
+def test_check_setup_replaces_the_session_key_and_starts_fresh_next_time(monkeypatch, tmp_path):
+    first_key, new_key = ApiKey(TOKEN), ApiKey(TOKEN + "-replacement")
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_wizard", cli._check_setup)
-    monkeypatch.setattr(cli, "_ask_confirm", lambda _: True)
-    monkeypatch.setattr(cli, "_read_api_key", lambda _: ApiKey(TOKEN))
-    fields = iter([PROFILE.model, PROFILE.reasoning])
-    monkeypatch.setattr(cli, "_ask_text", lambda *args: next(fields))
-    first = iter(["api", PROFILE.provider, "back"])
-    monkeypatch.setattr(cli, "_ask_select", lambda *args, **kwargs: next(first))
+    attempts = iter([(None, first_key), (first_key, new_key), (None, None)])
+
+    def enter_key(existing):
+        expected, replacement = next(attempts)
+        assert existing is expected
+        return replacement
+
+    monkeypatch.setattr(cli, "_read_api_key", enter_key)
+    discovered_with = []
+
+    def discover(provider, endpoint, key):
+        assert provider == PROFILE.provider and endpoint == ""
+        discovered_with.append(key)
+        return {PROFILE.model: ("high",)}
+
+    monkeypatch.setattr(api_catalog, "discover_models", discover)
+
+    choices = iter(
+        [
+            ("Check setup", "api", (None, None)),
+            ("API provider", PROFILE.provider, (None, None)),
+            ("Model", PROFILE.model, (None, None)),
+            ("Reasoning level", PROFILE.reasoning, (None, None)),
+            ("Check setup", "api", (PROFILE, first_key)),
+            ("API provider", PROFILE.provider, (PROFILE, first_key)),
+            ("Model", PROFILE.model, (PROFILE, first_key)),
+            ("Reasoning level", PROFILE.reasoning, (PROFILE, first_key)),
+            ("Check setup", "api", (PROFILE, new_key)),
+            ("API provider", "anthropic", (PROFILE, new_key)),
+            ("Check setup", "back", (PROFILE, new_key)),
+            ("Check setup", "back", (None, None)),
+        ]
+    )
+
+    def select(message, options, **kwargs):
+        expected, value, active = next(choices)
+        assert message == expected
+        assert cli._api_settings() == active
+        if message == "Check setup":
+            assert [option.value for option in options] == [
+                "submission",
+                "api",
+                *(["guest"] if active[0] else []),
+                "back",
+            ]
+            if active[0] is None:
+                assert options[1].name == "Connect an AI provider"
+        return value
+
+    monkeypatch.setattr(cli, "_ask_select", select)
     runner = CliRunner()
-    added = runner.invoke(cli.cli)
-    assert added.exit_code == 0, added.output
-    assert api_vault.last_profile() == PROFILE and vault.stored is not None
-    assert TOKEN not in added.output and TOKEN not in (tmp_path / "api-profile.json").read_text()
+    changed = runner.invoke(cli.cli)
+    assert changed.exit_code == 0, changed.exception
+    assert "Set (this session)" in changed.output
+    reopened = runner.invoke(cli.cli)
+    assert reopened.exit_code == 0, reopened.exception
+    assert "ChatGPT guest" in reopened.output and "Set (this session)" not in reopened.output
+    assert discovered_with == [first_key, new_key]
+    assert TOKEN not in changed.output + reopened.output
+    assert not list(tmp_path.iterdir())
 
-    monkeypatch.setattr(cli, "_read_api_key", lambda _: pytest.fail("The saved key should be reused"))
-    second = iter(["saved", "use", "forget", "back"])
-    monkeypatch.setattr(cli, "_ask_select", lambda *args, **kwargs: next(second))
-    reused = runner.invoke(cli.cli)
-    assert reused.exit_code == 0, reused.output
-    initial_guest, using_api, after_forgetting = reused.output.split("ChatGPT guest")
-    assert (
-        initial_guest and "Set (this session)" in using_api and "Set (this session)" not in after_forgetting
+
+@pytest.mark.parametrize(
+    ("provider", "host", "confirm"),
+    [
+        ("openai", None, True),
+        ("custom", "another.example.test", False),
+        ("custom", "another.example.test", True),
+        ("custom", "custom.example.test", True),
+    ],
+)
+def test_key_can_be_kept_only_for_the_same_credential_scope(monkeypatch, provider, host, confirm):
+    current = ApiOptions("custom", "old-model", endpoint="https://custom.example.test/v1/chat/completions")
+    selected = ApiOptions(
+        provider, "new-model", endpoint=f"https://{host}/v1/chat/completions" if host else ""
     )
-    assert "Saved API key removed" in using_api and TOKEN not in reused.output
-    assert api_vault.last_profile() is None and vault.stored is None
-
-
-def test_vault_failure_keeps_new_key_in_session(monkeypatch, capsys):
-    class UnavailableVault:
-        def load(self, options):
-            raise ValueError("Vault unavailable.")
-
-        def save(self, options, key):
-            raise ValueError("Could not save key.")
-
-    monkeypatch.setattr(cli, "_ask_confirm", lambda _: True)
     key = ApiKey(TOKEN)
-    monkeypatch.setattr(cli, "_read_api_key", lambda _: key)
+    prompted = []
+
+    def select(message, options, **_):
+        if message == "API provider":
+            return provider
+        if message == "Model":
+            return next(option.value for option in options if option.name == "Enter a model ID manually")
+        assert message == "Reasoning level"
+        return "default"
+
+    monkeypatch.setattr(cli, "_ask_select", select)
     monkeypatch.setattr(
-        api_vault, "remember_profile", lambda _: pytest.fail("Saving settings without a vault key")
+        cli,
+        "_ask_text",
+        lambda message, _: selected.endpoint if message.startswith("Full HTTPS") else selected.model,
     )
-    assert cli._select_api_key(PROFILE, None, None, UnavailableVault()) == (PROFILE, key)
-    output = capsys.readouterr().out
-    assert "Vault unavailable" in output and "active for this session" in output
-    assert TOKEN not in output
+    monkeypatch.setattr(cli, "_ask_confirm", lambda _: confirm)
+    monkeypatch.setattr(cli, "_read_api_key", lambda existing: prompted.append(existing) or existing)
+    monkeypatch.setattr(api_catalog, "discover_models", lambda *args: {})
+    monkeypatch.setattr(api_catalog, "reasoning_levels", lambda *args: ())
+    with cli.click.Context(cli.cli) as ctx:
+        ctx.meta[cli._API_SETTINGS] = current, key
+        result = cli._choose_api(current, key)
+        assert cli._api_settings() == (current, key)
+    if current.credential_scope == selected.credential_scope:
+        assert prompted == [key] and result == (selected, key)
+    else:
+        assert prompted == ([None] if confirm else []) and result is None
 
 
 def test_hidden_entry_refuses_echo_fallback(monkeypatch):

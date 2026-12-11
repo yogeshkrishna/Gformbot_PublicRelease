@@ -6,8 +6,9 @@ import pytest
 from click.testing import CliRunner
 from rich.console import Console
 
-from gformbot import cli, generator, previews
+from gformbot import cli, generator
 from gformbot.config import QuestionConfig, RunConfig
+from gformbot.state import Journal, batch_id
 
 
 @pytest.fixture
@@ -122,16 +123,22 @@ def test_preview_rejects_execution_overrides(batch):
     assert result.exit_code == 2 and "No such option" in result.output
 
 
-def test_completed_batches_are_not_offered_for_execution(batch, monkeypatch):
+def test_completed_batches_can_be_cleared_but_not_submitted_again(batch, monkeypatch):
     _, _, path = batch
     payload = json.loads(path.read_text())
     payload["submitted_indices"] = [1, 2]
     path.write_text(json.dumps(payload), encoding="utf-8")
 
+    journal = Journal(batch_id(payload))
+    journal.set(1, "confirmed")
+    journal.set(2, "confirmed")
+
     def choose(message, choices, **kwargs):
-        assert [choice.value for choice in choices] == ["refresh", "back"]
-        return "back"
+        assert [choice.value for choice in choices] == ["clear", "refresh", "back"]
+        return "clear" if path.exists() else "back"
 
     monkeypatch.setattr(cli, "_ask_select", choose)
+    monkeypatch.setattr(cli, "_ask_confirm", lambda message: True)
     assert cli._select_saved_preview() is None
-    assert path.resolve() in previews.available()
+    assert not path.exists()
+    assert journal.states() == {1: "confirmed", 2: "confirmed"}

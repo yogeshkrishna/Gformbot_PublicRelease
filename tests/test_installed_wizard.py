@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 URL = "https://docs.google.com/forms/d/e/offline-wizard-fixture/viewform"
 START = r"(?m)^> Start a new form"
 SOURCES = r"(?m)^> Generate answers with AI"
-CSV_PROMPT = r"Paste a CSV path, or press Enter to open the file picker"
+CSV_PROMPT = r"Paste (?:a|the) CSV path"
 INSTRUCTIONS = "Use concise handoff notes."
 UP, DOWN, ENTER = "\x1b[A", "\x1b[B", "\r"
 ANSI = re.compile(r"\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
@@ -147,6 +147,15 @@ def sandbox(tmp_path):
     return env, guide
 
 
+@pytest.fixture
+def serial_sandbox(sandbox):
+    env, _ = sandbox
+    preference = Path(env["LOCALAPPDATA"]) / "gformbot" / "submission-mode.json"
+    preference.parent.mkdir(parents=True)
+    preference.write_text('{"mode":"serial"}', encoding="utf-8")
+    return sandbox
+
+
 def _start(console, *, quick):
     console.expect(START)
     console.answer(UP if quick else "", "Paste your public Google Form link")
@@ -204,8 +213,8 @@ def _assert_rows(folder, responses):
 
 @pytest.mark.parametrize("quick", [False, True], ids=("normal", "quick"))
 @pytest.mark.parametrize("with_guide", [False, True], ids=("fresh", "guide"))
-def test_installed_wizard_submits_valid_answers(tmp_path, sandbox, quick, with_guide):
-    env, guide = sandbox
+def test_installed_wizard_submits_valid_answers(tmp_path, serial_sandbox, quick, with_guide):
+    env, guide = serial_sandbox
     with terminal(tmp_path, env) as console:
         (_quick if quick else _normal)(console, guide if with_guide else None)
         if not quick:
@@ -222,24 +231,45 @@ def test_installed_wizard_submits_valid_answers(tmp_path, sandbox, quick, with_g
         assert generation["guide"] is None
 
 
-def test_installed_wizard_parallel_mode_shows_batch_progress(tmp_path, sandbox):
+def test_installed_wizard_offers_csv_path_copied_while_prompt_is_open(tmp_path, serial_sandbox):
+    env, guide = serial_sandbox
+    clipboard = tmp_path / "clipboard.txt"
+    clipboard.touch()
+    with terminal(tmp_path, {**env, "GFORMBOT_WIZARD_FIXTURE_CLIPBOARD": str(clipboard)}) as console:
+        _start(console, quick=False)
+        console.answer("", r"(?m)^> Create new fictional responses")
+        console.answer(DOWN, "Number of new responses")
+        console.answer("", CSV_PROMPT)
+        clipboard.write_text(f'"{guide}"', encoding="utf-8")
+        console.expect("Use the CSV path in your clipboard")
+        console.answer("", "Extra instructions")
+        console.answer(INSTRUCTIONS, r"(?m)^> Submit 1 response")
+        console.answer("", "Finished: 1/1 submitted")
+        console.exit()
+    _assert_rows(tmp_path, [1])
+    [generation] = _trace(tmp_path, "generate")
+    assert generation["guide"]["example_profiles"] == [{"1": 1, "2": "Example from the guide CSV."}]
+
+
+def test_installed_wizard_defaults_to_parallel_and_shows_batch_progress(tmp_path, sandbox):
     env, _ = sandbox
     with terminal(tmp_path, env) as console:
         console.expect(START)
-        console.answer(DOWN * 2, r"(?m)^> View a form's questions")
-        console.answer(DOWN, r"Submission mode[^\r\n]*One at a time")
-        console.expect(r"(?m)^> Back")
-        console.answer(UP * 2, r"(?m)^> One at a time")
-        console.answer(DOWN, "Parallel submission selected")
-        console.expect(r"Submission mode[^\r\n]*Parallel \(experimental\)")
-        console.expect(r"(?m)^> Back")
-        console.answer("", r"(?m)^> View a form's questions")
+        console.answer(DOWN * 2, r"(?m)^> Check setup")
+        console.answer(
+            "", r"Submission mode[^\r\n]*Parallel \(experimental, responses can arrive out of order\)"
+        )
+        console.expect(r"(?m)^> Submission mode")
+        console.answer("", r"(?m)^> Parallel \(experimental")
+        console.answer(DOWN, r"(?m)^> Submission mode")
+        console.answer(UP, r"(?m)^> Check setup")
         console.write(DOWN * 3 + ENTER)
         _quick(console, count="3")
         console.expect("Confirming submissions")
         console.expect("All 3 responses submitted and confirmed.")
         console.exit()
     assert "Response 1 submitted" not in ANSI.sub("", console.output)
+    assert not (Path(env["LOCALAPPDATA"]) / "gformbot" / "submission-mode.json").exists()
     assert sorted(post["answer"] for post in _trace(tmp_path, "submit")) == [
         f"Fixture answer {i} records a distinct handoff." for i in range(1, 4)
     ]
@@ -286,32 +316,36 @@ def test_installed_wizard_keeps_incomplete_generation_without_submitting(tmp_pat
     assert len(generation) > 1 and all(call["ids"] == [2] for call in generation[1:])
 
 
-def test_installed_wizard_resumes_complete_batch_after_interrupt(tmp_path, sandbox):
-    env, _ = sandbox
+def test_installed_wizard_resumes_complete_batch_after_interrupt(tmp_path, serial_sandbox):
+    env, _ = serial_sandbox
     with terminal(
         tmp_path,
         {**env, "GFORMBOT_WIZARD_FIXTURE_INTERRUPT": "1"},
     ) as console:
         _quick(console, count="3", invalid=True)
+        assert "First time? Choose Start a new form" in ANSI.sub("", console.output)
         console.expect("Response 1 submitted")
         console.expect("Cancelled\\.")
         console.expect()
+        assert "Make sure to star my repo" not in ANSI.sub("", console.output)
     _assert_rows(tmp_path, [1])
     before = _trace(tmp_path, "generate")
     assert [call["ids"] for call in before] == [[1, 2, 3]]
     with terminal(tmp_path, env) as console:
         console.expect(START)
+        assert "First time?" not in ANSI.sub("", console.output)
         console.answer(DOWN, r"(?m)^> 1/3 submitted")
         console.answer("", r"(?m)^> Submit 2 responses")
         console.write(ENTER)
         console.expect("Finished: 3/3 submitted")
+        console.expect(r"\| Star GFormBot \(here ↗\)")
         console.exit()
     _assert_rows(tmp_path, [1, 2, 3])
     assert _trace(tmp_path, "generate") == before
 
 
-def test_installed_wizard_ignores_enter_queued_during_submission(tmp_path, sandbox):
-    env, _ = sandbox
+def test_installed_wizard_ignores_enter_queued_during_submission(tmp_path, serial_sandbox):
+    env, _ = serial_sandbox
     with terminal(tmp_path, {**env, "GFORMBOT_WIZARD_FIXTURE_QUEUED_ENTER": "1"}) as console:
         _quick(console, count="2")
         console.expect("Response 1 submitted")
@@ -327,27 +361,70 @@ def test_installed_wizard_ignores_enter_queued_during_submission(tmp_path, sandb
     _assert_rows(tmp_path, [1, 2])
 
 
-def test_installed_wizard_uses_hidden_input_for_optional_api_key(tmp_path, sandbox):
+def test_installed_wizard_recommends_a_model_after_hidden_key_entry(tmp_path, sandbox):
     env, _ = sandbox
     key = "synthetic-test-key-" + "x" * 32
     with terminal(tmp_path, env) as console:
         console.expect(START)
-        console.answer(DOWN * 2, r"(?m)^> View a form's questions")
-        console.answer(DOWN, r"(?m)^> Back")
-        console.answer(UP, r"(?m)^> OpenAI")
-        console.answer("", "Model ID or deployment name")
-        console.answer("invalid model", "Enter a valid model or deployment ID")
-        console.expect("Model ID or deployment name")
-        console.answer("fixture/new-model", "Reasoning level, token budget")
-        console.answer("high", r"API key \(hidden, Enter to cancel\)")
+        console.answer(DOWN * 2, r"(?m)^> Check setup")
+        console.answer("", r"(?m)^> Submission mode")
+        console.answer(DOWN, r"(?m)^> OpenAI")
+        console.answer("", r"API key \(hidden, Enter to cancel\)")
         console.answer("short", "Enter a valid API key")
         console.expect(r"API key \(hidden, Enter to cancel\)")
-        console.answer(key, r"Set \(this session\)")
-        console.expect(r"(?m)^> Back")
-        console.answer(UP, "ChatGPT guest")
-        console.expect(r"(?m)^> Back")
-        console.answer("", r"(?m)^> View a form's questions")
+        console.answer(key, r"Checking available models\.\.\.")
+        console.expect(r"(?m)^> fixture/recommended \(recommended\)")
+        console.answer("", r"Checking available reasoning levels\.\.\.")
+        console.expect(r"(?m)^> Use model default")
+        console.answer(DOWN * 2, r"Set \(this session\)")
+        console.expect(r"AI model[^\r\n]*fixture/recommended")
+        console.expect(r"Reasoning[^\r\n]*medium")
+        console.expect(r"(?m)^> Submission mode")
+        console.answer(DOWN * 2, "ChatGPT guest")
+        console.expect(r"(?m)^> Submission mode")
+        console.answer(UP, r"(?m)^> Check setup")
         console.write(DOWN * 3 + ENTER)
         console.exit()
     assert key not in console.output
     assert not (tmp_path / "calls.jsonl").exists()
+
+
+def test_installed_wizard_shows_update_after_start_without_resetting_selection(tmp_path, sandbox):
+    env, _ = sandbox
+    env["GFORMBOT_WIZARD_FIXTURE_UPDATE"] = "1"
+    with terminal(tmp_path, env) as console:
+        console.expect(START)
+        assert "A new release of GFormBot" not in console.output
+        console.write(UP)
+        console.expect(r"(?m)^>[ \t]*Quick submit")
+        (tmp_path / "show-update").touch()
+        console.expect(r"\[notice\] A new release of GFormBot is available: \S+ -> 0\.4\.8")
+        console.expect(r"To update, run: (?:py|python3) -m pip install --upgrade gformbot")
+        console.answer("", "Paste your public Google Form link")
+        console.answer(URL, "Number of responses")
+        console.write("\x03")
+        console.expect()
+
+
+def test_installed_wizard_can_send_feedback(tmp_path, sandbox):
+    env, _ = sandbox
+    with terminal(tmp_path, env) as console:
+        console.expect(START)
+        console.answer(DOWN * 2, r"(?m)^> Check setup")
+        console.answer(DOWN * 2, r"Feedback \(Enter to cancel\)")
+        console.answer("The guided menu helped.", "Send this feedback")
+        assert re.search(
+            r"Feedback \(Enter to cancel\)[ \t]*\r*\n[ \t]*The guided menu helped\.",
+            ANSI.sub("", console.output),
+        )
+        console.answer("y", "Feedback sent")
+        console.expect(r"\| Star GFormBot \(here ↗\)")
+        console.expect(r"(?m)^> Check setup")
+        console.answer(DOWN * 2, r"You can send feedback again in 59 min 30 sec\.")
+        console.expect(r"(?m)^> Check setup")
+        assert "Your message goes to the GFormBot maintainer." not in ANSI.sub("", console.output)
+        console.answer(DOWN * 3, START)
+        console.write(DOWN * 3 + ENTER)
+        console.expect()
+    assert [call["message"] for call in _trace(tmp_path, "feedback")] == ["The guided menu helped."]
+    assert not _trace(tmp_path, "submit")

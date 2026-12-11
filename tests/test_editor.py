@@ -4,6 +4,7 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
+from unittest.mock import Mock, call
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -74,6 +75,51 @@ def test_local_editor_escapes_data_and_limits_access(batch):
             request(editor, "save", {"responses": {1: answers[0]}}, **{"Content-Type": "text/plain"})[0]
             == 403
         )
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected", "discard"),
+    [
+        ({"Origin": "https://unrelated.invalid"}, 403, "body"),
+        ({"Content-Type": "text/plain"}, 403, "body"),
+        ({"Host": "unrelated.invalid"}, 404, "body"),
+        ({"Content-Type": "text/plain"}, 403, "timeout"),
+        ({"Content-Type": "text/plain", "Content-Length": "invalid"}, 403, "skip"),
+        ({"Content-Type": "text/plain", "Content-Length": "100000000"}, 403, "skip"),
+    ],
+)
+def test_early_post_rejection_replies_then_discards_body(batch, headers, expected, discard):
+    c, answers, _ = batch
+    with EditorServer(c, answers, lambda _: pytest.fail("Rejected request saved edits")) as editor:
+        cls = editor.server.RequestHandlerClass
+        handler = cls.__new__(cls)
+        stream = Mock()
+        stream.read1.return_value = b"{}"
+        if discard == "timeout":
+            stream.read1.side_effect = TimeoutError("no body arrived")
+        handler.path = editor.prefix + "save"
+        handler.command = "POST"
+        handler.headers = {
+            "Host": editor.host,
+            "Origin": editor.origin,
+            "Content-Type": "application/json",
+            "Content-Length": "2",
+            **headers,
+        }
+        handler.send = stream.send
+        handler.connection = stream
+        handler.rfile = stream
+        handler.do_POST()
+
+    message = "Editor session not found." if expected == 404 else "Only this editor can save changes."
+    assert stream.mock_calls[0] == call.send(expected, {"error": message})
+    stream.send.assert_called_once()
+    if discard == "skip":
+        stream.read1.assert_not_called()
+        stream.settimeout.assert_not_called()
+    else:
+        stream.read1.assert_called_once_with(2)
+        assert 0 < stream.settimeout.call_args.args[0] <= 0.25
 
 
 def test_editor_validates_all_edits_then_saves_once_and_closes(batch):

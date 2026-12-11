@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from gformbot import ai, chatgpt_http, cli
+from gformbot import ai, chatgpt_http, cli, generator
 from gformbot.artifacts import digest
 from gformbot.config import config_from_dict, config_from_schema, config_to_dict
 from gformbot.generator import load_reference, prepare_responses, validate_answer, write_csv
@@ -116,7 +116,7 @@ def test_required_and_invalid_answers_on_the_active_route_still_fail():
         validate_answer(config, {1: "Skip", 99: "Oops"})
 
 
-def test_csv_allows_missing_inactive_columns_but_preserves_full_profiles(tmp_path):
+def test_csv_allows_missing_inactive_columns_but_preserves_full_profiles(tmp_path, monkeypatch):
     config = config_from_schema(schema())
     csv = tmp_path / "input.csv"
     original = "Respondent,Course,Comment\nStudent,Math,Hi\nSkip,unused,retained\n"
@@ -128,7 +128,16 @@ def test_csv_allows_missing_inactive_columns_but_preserves_full_profiles(tmp_pat
     config.count = 2
     assert prepare_responses(config, rows, ordered=True) == rows
     output = tmp_path / "export.csv"
-    write_csv(config, rows, output)
+    constructed = []
+
+    def compile_routes(form):
+        constructed.append(form)
+        return Routing(form)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(generator, "Routing", compile_routes)
+        write_csv(config, rows, output)
+    assert constructed == [config]
     assert load_reference(config, output) == rows
     csv.write_text("Respondent,Course,Comment\nWorker,Math,Hi\n")
     with pytest.raises(ValueError, match="CSV row 2.*Job"):

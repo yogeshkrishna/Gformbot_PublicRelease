@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.7
+
+### Submission and recovery
+
+- Start in parallel mode when no submission preference is saved. The wizard and command line share that preference. Use `generate --parallel` or `--serial` to override it for one run.
+- Report a confirmed submission separately from a failed local save. Give clearer access errors when a Google Forms short link opens a blocked form.
+- Read multiline ChatGPT stream events and recover usable answers after an interruption. Lock active AI drafts against competing resumes or cleanup, and reduce memory use when saving large drafts.
+- Read each plan once when listing **Continue batches** and check the latest file and progress when it is selected. For a batch moved from another computer, verify its recorded progress against the original form before continuing.
+
+### Menu and setup
+
+- Show a first-run welcome and conversational `--help` with examples. Offer a clickable **Star GFormBot** link after the first fully confirmed batch and after sending feedback.
+- Check PyPI in the background when you open the interactive menu. Show the matching pip or pipx upgrade command when a newer release is available.
+- Open form images and videos with one click. **Show media links** also supports Enter and displays direct URLs for copying.
+- Browse for CSVs with native file pickers and confirm copied paths even after the prompt opens. Detect copied form links on macOS and Linux, and install the clipboard reader automatically on Windows. The README covers installation by operating system.
+- Use **Connect an AI provider** to enter a hidden key and pick a recommended model and reasoning level where supported. Keys stay in memory for the current session on every platform. The optional Windows credential store was removed.
+- Show save errors reliably in the Windows response editor.
+
+### Activity, cleanup, and feedback
+
+- Open recent activity directly from **More options**. Store summaries by default and use `generate --log-answers` to include answers in a debugging run.
+- Clear activity with `log --clear`, remove saved form settings with `config --reset`, or use `reset` for a broader local cleanup. These commands preserve submission recovery records.
+- Delete the listed batch files from **Continue batches** after confirmation. Cleanup checks local ownership before deleting a companion CSV and preserves changed or unverified files. Imported plans use the local activity log destination.
+- Send feedback from **More options**. The CLI shows the wait before you type if you have already sent feedback in the past hour.
+- Report a random installation ID and the cumulative number of confirmed submissions to the Cloudflare receiver. Usage reports omit form links, answers, files, and API keys.
+
 ## 0.4.6
 
 - Choose **Submission mode** in **Check setup** or run `generate --parallel` to opt in to up to 32 rolling submissions. The next response starts as soon as a slot frees up. One-at-a-time submission remains the default.

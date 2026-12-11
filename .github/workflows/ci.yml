@@ -118,12 +118,12 @@ jobs:
           # The module command also works when the launcher directory is not on PATH.
           PATH="" "$WHEEL_PYTHON" -m gformbot --version
           PATH="" "$WHEEL_PYTHON" -m gformbot --help
-          for command in generate prepare preview doctor config log; do
+          for command in generate prepare preview doctor config log reset; do
             "$WHEEL_PYTHON" -m gformbot "$command" --help
           done
           "$WHEEL_PYTHON" -m gformbot doctor --check
           "$WHEEL_PYTHON" -m pip install pytest
-          "$WHEEL_PYTHON" -m pytest -q gformbot-wheel-tests/test_transport.py gformbot-wheel-tests/test_editor.py gformbot-wheel-tests/test_chatgpt_http.py gformbot-wheel-tests/test_generation_recovery.py gformbot-wheel-tests/test_media.py
+          "$WHEEL_PYTHON" -m pytest -q gformbot-wheel-tests/test_transport.py gformbot-wheel-tests/test_editor.py gformbot-wheel-tests/test_chatgpt_http.py gformbot-wheel-tests/test_generation_recovery.py gformbot-wheel-tests/test_media.py gformbot-wheel-tests/test_usage_reporting.py
           if [ "$RUNNER_OS" = "Windows" ]; then
             "$WHEEL_PYTHON" -m pip install 'pywinpty>=3.1,<4'
           fi

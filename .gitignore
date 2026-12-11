@@ -22,6 +22,10 @@ ENV/
 # PyPI credentials
 .pypirc
 
+# Cloudflare development state
+/tools/usage-receiver/.wrangler/
+/tools/usage-receiver/wrangler.local.jsonc
+
 # Bot runtime output
 gformbot_log.csv
 gformbot_config.yaml

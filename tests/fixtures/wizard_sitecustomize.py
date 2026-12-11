@@ -46,7 +46,16 @@ def _wait_for_terminal_input():
 def _install():
     sys.addaudithook(_block_network)
     import gformbot
-    from gformbot import chatgpt_http, execution, inspector, transport
+    from gformbot import (
+        api_catalog,
+        chatgpt_http,
+        cli,
+        execution,
+        inspector,
+        transport,
+        updates,
+        usage_reporting,
+    )
 
     if not Path(gformbot.__file__).is_relative_to(Path(sys.prefix)):
         raise AssertionError(f"Expected the installed wheel, loaded {gformbot.__file__}")
@@ -104,9 +113,41 @@ def _install():
             print("Fixture waiting for a queued key.", flush=True)
             _wait_for_terminal_input()
 
+    def models(provider, endpoint, key):
+        assert provider == "openai" and not endpoint and key is not None
+        return {"fixture/recommended": ("low", "medium", "high"), "fixture/other": ()}
+
+    clipboard = os.environ.get("GFORMBOT_WIZARD_FIXTURE_CLIPBOARD")
+    feedback_sent = False
+
+    def feedback_request(request_id, message):
+        nonlocal feedback_sent
+        record("feedback", message=message)
+        feedback_sent = True
+        return 204, None
+
+    from gformbot import feedback
+
+    feedback.check_feedback = lambda: (429, 3570) if feedback_sent else (204, None)
+    feedback.post_feedback = feedback_request
+    usage_reporting.ENDPOINT = ""
+
+    def latest_release():
+        if os.environ.get("GFORMBOT_WIZARD_FIXTURE_UPDATE") != "1":
+            return None
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            if Path("show-update").is_file():
+                return "0.4.8"
+            sleep(0.02)
+        return None
+
+    updates._latest_release = latest_release
     inspector.urlopen = inspect
+    cli._clipboard_text = lambda: Path(clipboard).read_text(encoding="utf-8") if clipboard else ""
     transport.Client._request = forms_request
     chatgpt_http.Client.ask = ask
+    api_catalog.discover_models = models
     execution.time = SimpleNamespace(sleep=wait)
 
 

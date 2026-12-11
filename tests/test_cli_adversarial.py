@@ -31,7 +31,7 @@ def test_explicitly_saved_plan_survives_confirmed_interactive_execution(tmp_path
     assert plan.exists() and exported.exists()
 
 
-def test_instruction_only_form_change_stops_before_http_submission(tmp_path, monkeypatch):
+def test_instruction_only_form_change_stops_before_http_submission(tmp_path, monkeypatch, serial_mode):
     config = RunConfig(
         "https://docs.google.com/forms/d/e/test/viewform",
         count=1,
@@ -55,7 +55,7 @@ def test_instruction_only_form_change_stops_before_http_submission(tmp_path, mon
     assert calls == ["GET"]
 
 
-def test_legacy_plan_without_instruction_metadata_still_loads_and_submits(tmp_path, monkeypatch):
+def test_legacy_plan_without_instruction_metadata_still_loads_and_submits(tmp_path, monkeypatch, serial_mode):
     monkeypatch.chdir(tmp_path)
     config = RunConfig(
         "https://docs.google.com/forms/d/e/test/viewform",

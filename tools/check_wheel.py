@@ -10,10 +10,13 @@ from pathlib import Path
 _REQUIRED = {
     "gformbot/chatgpt_http.py",
     "gformbot/editor.html",
+    "gformbot/feedback.py",
     "gformbot/submission_wave.py",
     "gformbot/transport.py",
+    "gformbot/usage_reporting.py",
 }
 _RETIRED = {
+    "gformbot/api_vault.py",
     "gformbot/browser.py",
     "gformbot/chatgpt.py",
     "gformbot/filler.py",
@@ -58,6 +61,8 @@ def check_wheel(path):
         names = {re.split(r"[\s\[<>=!~;]", value, maxsplit=1)[0].lower() for value in requirements}
         if not {"urllib3", "certifi"} <= names:
             raise ValueError("Wheel is missing HTTPS requirements.")
+        if "keyring" in names:
+            raise ValueError("Wheel still includes the retired credential store.")
         if names & {"selenium", "pysocks", "trio", "trio-websocket", "websocket-client"} or any(
             re.match(r"urllib3\s*\[", value, re.I) for value in requirements
         ):

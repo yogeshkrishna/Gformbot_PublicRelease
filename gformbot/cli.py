@@ -29,6 +29,7 @@ from rich.text import Text
 from . import __version__
 from .config import (
     DEFAULT_CONFIG_NAME,
+    DEFAULT_LOG_NAME,
     RunConfig,
     clean_path,
     config_from_dict,
@@ -55,8 +56,15 @@ _CONTINUE_BATCHES = "Continue batches"
 _MEDIA_LINKS = "Show media links"
 _API_SETTINGS = "gformbot.api_settings"
 _PARALLEL_SUBMISSION = "gformbot.parallel_submission"
-_SERIAL_MODE = "One at a time"
-_PARALLEL_MODE = "Parallel (experimental)"
+_LOG_ANSWERS = "gformbot.log_answers"
+_UPDATE_CHECK = "gformbot.update_check"
+_STAR_PROMPT = "gformbot.star_prompt"
+_REPO_URL = "https://github.com/yogeshkrishna/Gformbot_PublicRelease"
+_STAR_MESSAGE = "| Make sure to star my repo and support me if you found it helpful!"
+_STAR_ACTION = "| Star GFormBot"
+_STAR_LINK = "here ↗"
+_SERIAL_MODE = "One at a time (safest, submits in order)"
+_PARALLEL_MODE = "Parallel (experimental, responses can arrive out of order)"
 _START_ACCENTS = {"quick": "#d3a6ff", "new": "#6bd8a2"}
 
 
@@ -89,12 +97,13 @@ def _ask_text(message, default="", *, completed=False, watch_clipboard=None):
             options["output"] = create_output()
         prompt = inquirer.text(message=message, **options)
         if watch_clipboard is not None:
-            _watch_clipboard_link(prompt, watch_clipboard)
+            _watch_clipboard(prompt, *watch_clipboard)
         value = run_prompt(prompt, typing=True)
         if value is None:
             raise click.Abort()
         return value.strip() or default
-    value = input(f"{message}" + (f" [{default}]" if default else "") + ": ").strip()
+    prompt = f"{message} [{default}]" if default else message
+    value = input(prompt if prompt.endswith("\n") else f"{prompt}: ").strip()
     return value or default
 
 
@@ -143,7 +152,7 @@ def _ask_confirm(message, default=False, *, completed=False, highlight_suffix=No
         console.print("Enter yes or no.")
 
 
-def _ask_select(message, choices, default=None, *, media=None):
+def _ask_select(message, choices, default=None, *, media=None, star_prompt=False, links=None):
     if _INQUIRER:
         from InquirerPy import inquirer
 
@@ -153,14 +162,27 @@ def _ask_select(message, choices, default=None, *, media=None):
             default=default,
             pointer=">",
         )
-        if message == "Start" and not console.no_color:
-            accent_choices(prompt, _START_ACCENTS)
+        if message == "Start":
+            if not console.no_color:
+                accent_choices(prompt, _START_ACCENTS)
+            ctx = click.get_current_context(silent=True)
+            if ctx is not None and _UPDATE_CHECK in ctx.meta:
+                _attach_update_notice(prompt.application, ctx.meta)
         if media is not None and media.media and console.is_terminal and not console.legacy_windows:
             _attach_media(prompt.application, media)
+        if links and console.is_terminal and not console.legacy_windows:
+            _attach_choice_links(prompt, links)
+        if star_prompt:
+            if console.is_terminal and not console.legacy_windows:
+                _attach_star_prompt(prompt.application)
+            else:
+                _print_star_prompt()
         value = run_prompt(prompt)
         if value is None:
             raise click.Abort()
         return value
+    if star_prompt:
+        _print_star_prompt()
     console.print(Text(message))
     for index, choice in enumerate(choices, 1):
         color = _START_ACCENTS.get(choice.value) if message == "Start" else None
@@ -195,6 +217,31 @@ def _print_banner():
     )
 
 
+def _print_welcome():
+    message = Text.assemble(
+        ("First time? ", "bold"),
+        "Choose ",
+        ("Start a new form", f"bold {_START_ACCENTS['new']}"),
+        " and paste your public Google Form link.\n\n",
+        ("Feeling stuck? ", "bold"),
+        "Use ",
+        ("gformbot --help", "bold bright_cyan"),
+        " to figure your way out :)",
+    )
+    console.print(
+        Panel(
+            message,
+            title=Text("Welcome to GFormBot!", style="bold cyan"),
+            title_align="left",
+            subtitle=Text(__version__, style="dim"),
+            subtitle_align="right",
+            border_style="cyan",
+            padding=(1, 1),
+            width=80,
+        )
+    )
+
+
 def _section(title):
     console.rule(Text(title, style="bold cyan"))
 
@@ -203,17 +250,52 @@ def _info(message):
     console.print(Text(str(message), style="cyan"))
 
 
-def _clipboard_url():
-    try:
-        import pyperclip
+def _clipboard_readers():
+    commands = []
+    if sys.platform == "darwin":
+        commands.append(("pbpaste",))
+    elif sys.platform == "linux":
+        if os.environ.get("WAYLAND_DISPLAY"):
+            commands.append(("wl-paste", "--no-newline"))
+        if os.environ.get("DISPLAY"):
+            commands.extend(
+                (("xclip", "-selection", "clipboard", "-out"), ("xsel", "--clipboard", "--output"))
+            )
+    for name, *args in commands:
+        if executable := shutil.which(name):
+            yield [executable, *args]
 
-        value = pyperclip.paste().strip()
-        if not value.isprintable():
-            return None
-        valid, _ = _validate_form_url(value)
-        return value if valid else None
-    except Exception:
+
+def _clipboard_text():
+    if sys.platform == "win32":
+        try:
+            import pyperclip
+
+            return pyperclip.paste()
+        except Exception:
+            return ""
+    for command in _clipboard_readers():
+        try:
+            return subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                encoding="utf-8",
+                timeout=0.3,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            continue
+    return ""
+
+
+def _clipboard_url():
+    value = _clipboard_text().strip()
+    if not value.isprintable():
         return None
+    valid, _ = _validate_form_url(value)
+    return value if valid else None
 
 
 def _copy_to_clipboard(value):
@@ -242,11 +324,11 @@ def _copy_to_clipboard(value):
     return False
 
 
-class _ClipboardLink(Exception):
-    """Switch an empty URL prompt to clipboard confirmation."""
+class _ClipboardValue(Exception):
+    """Switch an empty prompt to clipboard confirmation."""
 
 
-def _watch_clipboard_link(prompt, previous):
+def _watch_clipboard(prompt, read, previous):
     from asyncio import sleep, to_thread
 
     session = prompt._session
@@ -258,13 +340,34 @@ def _watch_clipboard_link(prompt, previous):
             await sleep(0.25)
             if buffer.text:
                 continue
-            link = await to_thread(_clipboard_url)
-            if link and link != previous and not buffer.text and not app.is_done:
+            candidate = await to_thread(read)
+            if candidate and candidate != previous and not buffer.text and not app.is_done:
                 prompt.status["skipped"] = True
-                app.exit(exception=_ClipboardLink(link))
+                app.exit(exception=_ClipboardValue(candidate))
                 return
 
     app.pre_run_callables.append(lambda: app.create_background_task(check_clipboard()))
+
+
+def _prompt_with_clipboard(ask, label, read, accept, *, completed=False):
+    candidate = read() if _INQUIRER else None
+    options = {"completed": True} if completed else {}
+    while True:
+        if candidate and _ask_confirm(
+            f"Use the {label} in your clipboard? {candidate}",
+            default=True,
+            highlight_suffix=candidate,
+            **options,
+        ):
+            if (accepted := accept(candidate)) is not None:
+                return accepted
+        try:
+            while True:
+                watch = (read, candidate) if _INQUIRER else None
+                if (accepted := accept(ask(watch))) is not None:
+                    return accepted
+        except _ClipboardValue as found:
+            candidate = found.args[0]
 
 
 def _validate_form_url(url):
@@ -278,27 +381,22 @@ def _validate_form_url(url):
 
 
 def _url_prompt(*, completed=False):
-    url = _clipboard_url()
     options = {"completed": True} if completed else {}
-    while True:
-        if url and _ask_confirm(
-            f"Use the form URL in your clipboard? {url}", default=True, highlight_suffix=url, **options
-        ):
+
+    def accept(url):
+        valid, message = _validate_form_url(url)
+        if valid:
             return url
-        try:
-            while True:
-                entered = _ask_text(
-                    "Paste your public Google Form link", watch_clipboard=url or "", **options
-                )
-                valid, message = _validate_form_url(entered)
-                if valid:
-                    return entered
-                console.print(Text(message, style="yellow"))
-        except _ClipboardLink as found:
-            url = found.args[0]
-        except PromptBack:
-            if not url:
-                raise
+        console.print(Text(message, style="yellow"))
+        return None
+
+    return _prompt_with_clipboard(
+        lambda watch: _ask_text("Paste your public Google Form link", watch_clipboard=watch, **options),
+        "form URL",
+        _clipboard_url,
+        accept,
+        completed=completed,
+    )
 
 
 def _show_form(config):
@@ -427,28 +525,24 @@ def _media_table(config, *, plain_links=False, max_items=None):
     return table
 
 
-def _attach_media(app, config):
-    """Render media inside the prompt layout so a redraw cannot swallow a key."""
-    import asyncio
-    from functools import partial
+def _open_link(link):
+    try:
+        return click.launch(link) == 0
+    except OSError:
+        return False
 
-    from prompt_toolkit.filters import Always, IsDone
-    from prompt_toolkit.formatted_text import FormattedText
-    from prompt_toolkit.layout import HSplit, Window
-    from prompt_toolkit.layout.containers import ConditionalContainer
-    from prompt_toolkit.layout.controls import FormattedTextControl
+
+def _prompt_links(app):
+    import asyncio
+
     from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 
-    colors = {"green": "#6bd8a2", "yellow": "#e6bc68", "bright_black": "#9ca8b8"}
     hovered = pressed = None
     launch_failed = False
 
     async def open_link(link):
         nonlocal launch_failed
-        try:
-            launch_failed = await asyncio.to_thread(click.launch, link) != 0
-        except OSError:
-            launch_failed = True
+        launch_failed = not await asyncio.to_thread(_open_link, link)
         app.invalidate()
 
     def on_mouse(event, key=None, link=None):
@@ -467,7 +561,106 @@ def _attach_media(app, config):
         else:
             return NotImplemented
 
+    return on_mouse, lambda: (hovered, launch_failed)
+
+
+def _attach_prompt_header(app, render):
+    from prompt_toolkit.filters import Always, IsDone
+    from prompt_toolkit.layout import HSplit, Window
+    from prompt_toolkit.layout.containers import ConditionalContainer
+    from prompt_toolkit.layout.controls import FormattedTextControl
+
+    window = Window(FormattedTextControl(render), dont_extend_height=True)
+    app.layout.container = HSplit([ConditionalContainer(window, filter=~IsDone()), app.layout.container])
+    app.renderer.mouse_support = Always()
+
+
+def _attach_update_notice(app, meta):
+    from asyncio import shield, wrap_future
+
+    from prompt_toolkit.filters import Condition, IsDone
+    from prompt_toolkit.layout import ConditionalContainer, HSplit, Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+
+    from .updates import upgrade_command
+
+    check = meta[_UPDATE_CHECK]
+    accent = "" if console.no_color else "fg:ansibrightblue"
+
+    def ready():
+        return check.done() and check.result() is not None
+
     def render():
+        meta.pop(_UPDATE_CHECK, None)
+        return [
+            (accent, "[notice]"),
+            ("", f" A new release of GFormBot is available: {__version__} -> {check.result()}\n"),
+            (accent, "[notice]"),
+            ("", f" To update, run: {upgrade_command()}"),
+        ]
+
+    async def refresh():
+        await shield(wrap_future(check))
+        if not ready():
+            meta.pop(_UPDATE_CHECK, None)
+        app.invalidate()
+
+    notice = Window(FormattedTextControl(render), dont_extend_height=True, wrap_lines=True)
+    app.layout.container = HSplit(
+        [ConditionalContainer(notice, filter=Condition(ready) & ~IsDone()), app.layout.container]
+    )
+    app.pre_run_callables.append(lambda: app.create_background_task(refresh()))
+
+
+def _attach_choice_links(prompt, links):
+    from functools import partial
+
+    app, control = prompt.application, prompt.content_control
+    on_mouse, link_state = _prompt_links(app)
+
+    def decorate(render):
+        def render_choice(choice):
+            key = choice["value"]
+            parts = render(choice)
+            url = links.get(key)
+            handler = partial(on_mouse, key=key, link=url) if url else on_mouse
+            hovered, _ = link_state()
+            return [
+                (style + (" underline reverse" if key == hovered else " underline"), text, handler)
+                if url and text == choice["name"]
+                else (style, text, on_mouse)
+                for style, text in parts
+            ]
+
+        return render_choice
+
+    control._get_normal_text = decorate(control._get_normal_text)
+    control._get_hover_text = decorate(control._get_hover_text)
+
+    def hint():
+        _, launch_failed = link_state()
+        message = (
+            "Could not open the browser. Choose Show URLs to copy."
+            if launch_failed
+            else "Click a media link or select it with Enter."
+        )
+        return [("", message, on_mouse)]
+
+    _attach_prompt_header(app, hint)
+
+
+def _attach_media(app, config):
+    """Render media inside the prompt layout so a redraw cannot swallow a key."""
+    import asyncio
+    from functools import partial
+
+    from prompt_toolkit.formatted_text import FormattedText
+
+    colors = {"green": "#6bd8a2", "yellow": "#e6bc68", "bright_black": "#9ca8b8"}
+    on_mouse, link_state = _prompt_links(app)
+
+    def render():
+        hovered, launch_failed = link_state()
         size = app.output.get_size()
         limit = max(0, size.rows - 13)
         if not limit:
@@ -490,7 +683,7 @@ def _attach_media(app, config):
         hint = (
             "Could not open the browser. Choose Show media links for direct URLs."
             if launch_failed
-            else "Click a link to open it, or choose Show media links for direct URLs."
+            else "Click Open image or Open video, or choose Show media links for the full list."
         )
         fragments.append(("", hint + "\n", on_mouse))
         return FormattedText(fragments)
@@ -506,10 +699,68 @@ def _attach_media(app, config):
                 app.invalidate()
             previous = current
 
-    window = Window(FormattedTextControl(render), dont_extend_height=True)
-    app.layout.container = HSplit([ConditionalContainer(window, filter=~IsDone()), app.layout.container])
-    app.renderer.mouse_support = Always()
+    _attach_prompt_header(app, render)
     app.pre_run_callables.append(lambda: app.create_background_task(refresh()))
+
+
+def _show_media_links(config):
+    while True:
+        links, loading = _media_status(config)
+        choices = [
+            _choice(
+                asset["key"], f"Open {asset['kind']} · {asset['caption'] or 'Section ' + str(asset['page'])}"
+            )
+            for asset in config.media
+            if asset["key"] in links
+        ]
+        if loading:
+            choices.append(_choice("refresh", "Refresh links"))
+        elif not links:
+            _info("No media links are available for this form.")
+            return
+        choices.extend([_choice("copy", "Show URLs to copy"), _choice("back", "Back")])
+        try:
+            task = _ask_select("Media links", choices, default="back", links=links)
+        except PromptBack:
+            return
+        if task == "back":
+            return
+        if task == "copy":
+            console.print(_media_table(config, plain_links=True))
+            return
+        if task in links and not _open_link(links[task]):
+            _info("Could not open the browser. Choose Show URLs to copy.")
+
+
+def _attach_star_prompt(app):
+    from functools import partial
+
+    on_mouse, link_state = _prompt_links(app)
+    open_repo = partial(on_mouse, key=_REPO_URL, link=_REPO_URL)
+
+    def render():
+        hovered, launch_failed = link_state()
+        if launch_failed:
+            return [("", f"{_STAR_MESSAGE}\n{_STAR_ACTION} at {_REPO_URL}")]
+        style = "underline" if console.no_color else "fg:#6bd8a2 underline"
+        if hovered:
+            style += " reverse"
+        return [
+            ("", f"{_STAR_MESSAGE}\n{_STAR_ACTION} (", on_mouse),
+            (style, _STAR_LINK, open_repo),
+            ("", ")", on_mouse),
+        ]
+
+    _attach_prompt_header(app, render)
+
+
+def _print_star_prompt():
+    if not console.is_terminal or console.legacy_windows:
+        _info(f"{_STAR_MESSAGE}\n{_STAR_ACTION} at {_REPO_URL}")
+        return
+    message = Text(f"{_STAR_MESSAGE}\n{_STAR_ACTION} (", style="cyan")
+    message.append(_STAR_LINK, style=Style(underline=True, link=_REPO_URL))
+    console.print(message.append(")"))
 
 
 def _run_inspect(url, *, display=True):
@@ -554,43 +805,74 @@ class GenerationDeferred(Exception):
     """Return to Start with the AI draft saved."""
 
 
-def _pick_csv_file(title):
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except ImportError as exc:
-        raise ValueError("Python Tk support is unavailable.") from exc
-
-    try:
-        root = tk.Tk()
+def _csv_path(value, *, clipboard=False):
+    if not value or (clipboard and not value.isprintable()):
+        return None
+    # Preserve literal paths before trying shell escaping or environment expansion.
+    names = [value]
+    if os.name != "nt":
         try:
-            root.withdraw()
-            root.attributes("-topmost", True)
-            return filedialog.askopenfilename(parent=root, title=title, filetypes=[("CSV files", "*.csv")])
-        finally:
-            root.destroy()
-    except (OSError, RuntimeError, tk.TclError) as exc:
-        raise ValueError(str(exc)) from exc
+            words = shlex.split(value)
+        except ValueError:
+            words = []
+        if len(words) == 1 and words[0] != value:
+            names.append(words[0])
+    for name in names:
+        for convert in (Path, clean_path):
+            try:
+                path = convert(name)
+                # Only inspect local paths automatically. Network paths can still be typed.
+                if clipboard and str(path).startswith(("\\\\", "//")):
+                    continue
+                if path.suffix.lower() == ".csv" and path.is_file():
+                    return path
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return None
+
+
+def _clipboard_csv():
+    value = _clipboard_text().strip()
+    if "://" in value:
+        return None
+    path = _csv_path(value, clipboard=True)
+    return str(path) if path is not None and str(path).isprintable() else None
 
 
 def _select_csv(title="Choose response CSV"):
-    while True:
-        selected = _ask_text("Paste a CSV path, or press Enter to open the file picker")
-        if not selected:
+    from . import file_picker
+
+    can_browse = file_picker.available()
+
+    def ask(watch):
+        parts = ["Paste a CSV path"]
+        if sys.platform == "darwin":
+            parts.append("drag a file from Finder")
+        if can_browse:
+            parts.append("press Enter to browse")
+        message = ", ".join(parts[:-1] + [f"or {parts[-1]}"]) if len(parts) > 1 else parts[0]
+        return _ask_text(message, **({"watch_clipboard": watch} if watch is not None else {}))
+
+    def accept(selected):
+        nonlocal can_browse
+        if not selected and can_browse:
             try:
-                selected = _pick_csv_file(title)
-            except ValueError as exc:
-                _info(f"Could not open the file picker. Paste a CSV path instead. {exc}")
-                continue
-            if not selected:
+                selected = file_picker.pick_csv(title)
+            except file_picker.PickerUnavailable as exc:
+                can_browse = False
+                _info(f"{exc} Paste a CSV path instead.")
+                return None
+            if selected is None:
                 raise FileSelectionCancelled()
-        try:
-            path = clean_path(selected)
-            if path.suffix.lower() == ".csv" and path.is_file():
+        if (path := _csv_path(selected)) is not None:
+            try:
                 return path.resolve()
-        except (OSError, RuntimeError, ValueError):
-            pass
+            except (OSError, RuntimeError):
+                pass
         _info("Choose an existing .csv file.")
+        return None
+
+    return _prompt_with_clipboard(ask, "CSV path", _clipboard_csv, accept)
 
 
 def _mapping(config, headers, *, preview=True):
@@ -892,7 +1174,14 @@ def _save_plan(
         raise ValueError(f"Output already exists: {target}. Choose a different filename.")
     if config.pool_file and target.resolve() == clean_path(config.pool_file).resolve():
         raise ValueError("A plan cannot overwrite the source CSV.")
-    from .artifacts import describe, digest
+    from .artifacts import describe, digest, is_temporary_plan
+
+    if artifacts is not None:
+        files = describe(artifacts, target.parent)
+    else:
+        directory, files = getattr(config, "_generated_artifacts", (target.parent.resolve(), []))
+        if directory != target.parent.resolve():
+            raise ValueError("Generated CSV and response plan must share an output directory.")
 
     draft = getattr(config, "_generation_draft", None)
     payload = {
@@ -911,13 +1200,10 @@ def _save_plan(
         ),
         "responses": answers,
         "cleanup_on_success": cleanup_on_success,
-        "temporary_files": describe(
-            artifacts if artifacts is not None else getattr(config, "_generated_artifacts", []), target.parent
-        ),
     }
     target.parent.mkdir(parents=True, exist_ok=True)
     from .locking import file_lock
-    from .state import atomic_json
+    from .state import Journal, atomic_json, batch_id
 
     while True:
         with file_lock(target, timeout=5):
@@ -926,20 +1212,33 @@ def _save_plan(
                     raise ValueError(f"Output already exists: {target}. Choose a different filename.")
                 target = _available_path("gformbot-responses.json")
                 continue
+            owner = target.resolve()
+            payload["owner_path"] = str(owner)
             atomic_json(target, payload)
             config._plan_digest = digest(target)
+            if is_temporary_plan(owner, payload):
+                try:
+                    Journal(batch_id(payload)).record_plan_files(owner, files)
+                except ValueError as exc:
+                    _info(f"{exc}. Saved response files will be kept.")
+            config.__dict__.pop("_generated_artifacts", None)
+            if not _remember_plan(target):
+                config._generation_draft = None
             break
+    _finish_generation_draft(config)
+    _info(f"Answers saved: {target.resolve()}")
+    return target
+
+
+def _remember_plan(path):
     from .previews import remember
 
     try:
-        remember(target)
+        remember(path)
     except OSError as exc:
-        _info(f"Answers saved, but could not remember their location: {exc}. Use the saved file with --data.")
-        config._generation_draft = None
-    else:
-        _finish_generation_draft(config)
-    _info(f"Answers saved: {target.resolve()}")
-    return target
+        _info(f"Could not add this plan to Continue batches: {exc}. Use the saved file with --data.")
+        return False
+    return True
 
 
 def _finish_plan(path, expected_digest, keep_files=False):
@@ -952,7 +1251,10 @@ def _finish_plan(path, expected_digest, keep_files=False):
     if removed:
         _info("Removed completed response files: " + ", ".join(p.name for p in removed))
     if preserved:
-        _info("Kept changed or inaccessible response files: " + ", ".join(str(p) for p in preserved))
+        _info(
+            "Kept changed, inaccessible, or unverified response files: "
+            + ", ".join(str(p) for p in preserved)
+        )
 
 
 def _next_action(count):
@@ -991,51 +1293,66 @@ def _show_quality_warnings(warnings):
 
 
 def _load_plan(path):
-    from .generator import validate_answer
-    from .inspector import schema_fingerprint
-    from .routing import Routing
-
     try:
         snapshot = clean_path(path).read_bytes()
         payload = json.loads(snapshot.decode("utf-8-sig"))
-        if payload.get("schema_version") not in (1, 2) or payload.get("kind") != "gformbot-run":
-            raise ValueError("Unknown response plan format.")
-        config = config_from_dict(payload["config"])
-        config._plan_digest = hashlib.sha256(snapshot).hexdigest()
-        config._instructions_known = "instructions" in payload["config"]
-        if schema_fingerprint(config) != payload["form_fingerprint"]:
-            raise ValueError("The plan's form schema was changed; prepare a fresh plan.")
-        routes = Routing(config)
-        answers = [validate_answer(config, answer, routing=routes) for answer in payload["responses"]]
-        if len(answers) != config.count:
-            raise ValueError("The saved response count is inconsistent.")
-        requested = payload.get("requested_count", config.count)
-        if type(requested) is not int or not config.count <= requested <= config.max_runs:
-            raise ValueError("The saved requested response count is invalid.")
-        config._requested_count = requested
-        submitted = payload.get("submitted_indices", [])
-        if (
-            not isinstance(submitted, list)
-            or any(type(i) is not int or not 1 <= i <= config.count for i in submitted)
-            or len(set(submitted)) != len(submitted)
-        ):
-            raise ValueError("The saved submission progress is invalid.")
-        from .state import Journal, batch_id
-
-        journal_states = Journal(batch_id(payload)).states()
-        config._submitted_indices = sorted(
-            set(submitted) | {i for i, state in journal_states.items() if state == "confirmed"}
-        )
-        config._outcomes = journal_states
-        config._submission_started = payload.get("submission_started") is True
-        config._quality_warnings = _quality_warnings(
-            payload, set(range(1, len(answers) + 1)) - set(config._submitted_indices)
-        )
-        if not Path(config.log_file).is_absolute():
-            config.log_file = str(clean_path(path).resolve().parent / config.log_file)
+        config, answers, _ = _validate_plan_snapshot(snapshot, payload)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"Cannot load response plan {path}: {exc}") from exc
     return config, answers
+
+
+def _matching_local_config(config):
+    from .inspector import schema_fingerprint
+
+    path = Path(DEFAULT_CONFIG_NAME)
+    if path.is_file():
+        saved = load_config(path)
+        if schema_fingerprint(saved) == schema_fingerprint(config):
+            return saved
+    return None
+
+
+def _validate_plan_snapshot(snapshot, payload):
+    from .generator import validate_answer
+    from .inspector import schema_fingerprint
+    from .routing import Routing
+    from .state import Journal, batch_id
+
+    if payload.get("schema_version") not in (1, 2) or payload.get("kind") != "gformbot-run":
+        raise ValueError("Unknown response plan format.")
+    config = config_from_dict(payload["config"], log_file=DEFAULT_LOG_NAME)
+    config._plan_digest = hashlib.sha256(snapshot).hexdigest()
+    config._instructions_known = "instructions" in payload["config"]
+    if schema_fingerprint(config) != payload["form_fingerprint"]:
+        raise ValueError("The plan's form schema was changed; prepare a fresh plan.")
+    routes = Routing(config)
+    answers = [validate_answer(config, answer, routing=routes) for answer in payload["responses"]]
+    if len(answers) != config.count:
+        raise ValueError("The saved response count is inconsistent.")
+    requested = payload.get("requested_count", config.count)
+    if type(requested) is not int or not config.count <= requested <= config.max_runs:
+        raise ValueError("The saved requested response count is invalid.")
+    config._requested_count = requested
+    submitted = payload.get("submitted_indices", [])
+    if (
+        not isinstance(submitted, list)
+        or any(type(i) is not int or not 1 <= i <= config.count for i in submitted)
+        or len(set(submitted)) != len(submitted)
+    ):
+        raise ValueError("The saved submission progress is invalid.")
+
+    identity = batch_id(payload)
+    journal_states = Journal(identity).states()
+    config._submitted_indices = sorted(
+        set(submitted) | {i for i, state in journal_states.items() if state == "confirmed"}
+    )
+    config._outcomes = journal_states
+    config._submission_started = payload.get("submission_started") is True
+    config._quality_warnings = _quality_warnings(
+        payload, set(range(1, len(answers) + 1)) - set(config._submitted_indices)
+    )
+    return config, answers, identity
 
 
 def _track_plan(config, answers, path, expected_digest, *, interactive=None, session=None):
@@ -1095,11 +1412,15 @@ def _track_plan(config, answers, path, expected_digest, *, interactive=None, ses
 def _locked_submission(config, answers, path, *, interactive=None):
     from .artifacts import digest
     from .state import Session
+    from .usage_reporting import schedule
 
     path = clean_path(path)
     expected = getattr(config, "_plan_digest", None) or digest(path)
     with Session.open_for_submission(path, expected) as session:
-        yield _track_plan(config, answers, path, expected, interactive=interactive, session=session)
+        try:
+            yield _track_plan(config, answers, path, expected, interactive=interactive, session=session)
+        finally:
+            schedule()
 
 
 def _show_answer(answer, config, index=1, *, sample=False):
@@ -1155,6 +1476,7 @@ def _edit_batch(config, answers, path):
 
     path = clean_path(path)
     expected = digest(path)
+    log_file = config.log_file
     config, answers = _load_plan(path)
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     journal = Journal(batch_id(payload))
@@ -1180,6 +1502,7 @@ def _edit_batch(config, answers, path):
     _info("Opening the local response editor. Finish in the editor to return here.")
     review(config, answers, save, statuses)
     current, rows = _load_plan(path)
+    current.log_file = log_file
     return current, rows, path
 
 
@@ -1197,6 +1520,8 @@ def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=Fa
                 _info(f"Finished: {counts}.")
                 finished = True
             _finish_plan(path, config._plan_digest, keep_files=keep_files or finished is False)
+            if remaining:
+                _offer_star(config, len(answers), finished)
     except (OSError, ValueError) as exc:
         _info(f"Could not finish submission: {exc}")
         _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
@@ -1251,7 +1576,9 @@ def _manage_batch(config, answers, path, *, keep_files=False):
             except PromptBack:
                 connections.close()
                 preview = None
+                log_file = config.log_file
                 config, answers = _load_plan(path)
+                config.log_file = log_file
                 continue
             return
 
@@ -1270,12 +1597,35 @@ def _run_ui():
 def _runner(config, answers):
     from .execution import Runner
 
+    config._log_answers = _log_answers_enabled()
     return Runner(config, answers, _run_ui(), getattr(config, "_session", None))
+
+
+def _log_answers_enabled():
+    ctx = click.get_current_context(silent=True)
+    return bool(ctx and ctx.meta.get(_LOG_ANSWERS))
+
+
+def _submission_mode_path():
+    from .previews import index_path
+
+    return index_path().with_name("submission-mode.json")
+
+
+def _saved_parallel_mode():
+    try:
+        return json.loads(_submission_mode_path().read_text(encoding="utf-8")) == {"mode": "parallel"}
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def _parallel_enabled():
     ctx = click.get_current_context(silent=True)
-    return ctx is not None and ctx.meta.get(_PARALLEL_SUBMISSION)
+    if ctx is not None and _PARALLEL_SUBMISSION in ctx.meta:
+        return ctx.meta[_PARALLEL_SUBMISSION]
+    return _saved_parallel_mode()
 
 
 def _run_submit(config, *, answers=None, compact=False, preview=None):
@@ -1306,34 +1656,38 @@ class SavedDraft:
 
 
 def _saved_batches():
-    from .previews import candidates
-    from .state import batch_id
+    from .artifacts import is_temporary_plan
+    from .previews import _remembered, candidates
 
     matches, unreadable = [], 0
     plan_ids = set()
-    for path, known in candidates().items():
+    remembered = set(_remembered())
+    for path, known in candidates(remembered=remembered).items():
         try:
-            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+            snapshot = path.read_bytes()
+            payload = json.loads(snapshot.decode("utf-8-sig"))
         except (OSError, ValueError, RecursionError):
             unreadable += known
             continue
+        if not isinstance(payload, dict) or payload.get("kind") != "gformbot-run":
+            continue
+        if path not in remembered and not is_temporary_plan(path, payload):
+            continue
         try:
-            if not isinstance(payload, dict) or payload.get("kind") != "gformbot-run":
-                continue
-            saved, answers = _load_plan(path)
-            plan_ids.add(batch_id(payload))
+            saved, answers, identity = _validate_plan_snapshot(snapshot, payload)
+            plan_ids.add(identity)
             if len(saved._submitted_indices) == saved.count:
                 continue
             created = datetime.fromisoformat(payload["created_at"]).timestamp()
             matches.append((created, SavedPreview(path, saved, answers)))
-        except (ValueError, OSError, KeyError, TypeError, OverflowError):
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError):
             unreadable += 1
     from .ai_draft import Draft, saved_paths
 
     for path in saved_paths():
         try:
             draft = Draft.read(path)
-            if draft.identity not in plan_ids:
+            if draft.owns_path and draft.identity not in plan_ids:
                 matches.append((draft.created_at.timestamp(), SavedDraft(draft.path, draft.progress_label())))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
             unreadable += 1
@@ -1353,15 +1707,32 @@ def _batch_label(batch, created):
 def _select_saved_preview():
     while True:
         matches, unreadable = _saved_batches()
-        _info("Newest first by creation time. Confirmed submissions are skipped.")
+        if matches:
+            _info("Newest first. Confirmed submissions are skipped.")
+        else:
+            _info("No unfinished response batches.")
         if unreadable:
             _info(f"Skipped {unreadable} unreadable saved file(s).")
         choices = [_choice(batch, _batch_label(batch, created)) for created, batch in matches]
-        if not choices:
-            _info("No unfinished response batches found.")
-        choices += [_choice("refresh", "Refresh batches"), _choice("back", "Back")]
-        selected = _ask_select(_CONTINUE_BATCHES, choices)
+        choices += [
+            _choice("clear", "Clear saved batches"),
+            _choice("refresh", "Refresh batches"),
+            _choice("back", "Back"),
+        ]
+        selected = _ask_select(_CONTINUE_BATCHES, choices, default=None if matches else "back")
         if selected == "refresh":
+            continue
+        if selected == "clear":
+            if _ask_confirm("Permanently delete the listed batch files, temporary files, and AI drafts?"):
+                displayed = {
+                    batch.path: batch.config._plan_digest
+                    for _, batch in matches
+                    if isinstance(batch, SavedPreview)
+                }
+                try:
+                    _clear_saved_batches(displayed=displayed)
+                except (OSError, ValueError) as exc:
+                    _info(f"Could not finish clearing saved batches: {exc}")
             continue
         if selected == "back":
             return None
@@ -1377,6 +1748,24 @@ def _select_saved_preview():
             _info(str(exc))
 
 
+def _clear_saved_batches(*, displayed=None):
+    from .local_cleanup import clear_batches
+
+    removed, skipped, forgotten = clear_batches(displayed=displayed)
+    if removed:
+        files = "file" if removed == 1 else "files"
+        _info(f"Deleted {removed} saved {files}.")
+    if forgotten:
+        plans = "plan" if forgotten == 1 else "plans"
+        files = "File" if forgotten == 1 else "Files"
+        _info(f"Removed {forgotten} saved {plans} from this list. {files} kept on disk.")
+    if skipped:
+        _info(f"Kept {skipped} file(s) that were unreadable, changed, or in use.")
+    if not (removed or skipped or forgotten):
+        _info("Nothing to clear.")
+    return skipped
+
+
 def _prepare_ai_answers(config, reference, instructions, *, save_csv=False, review_progress=None):
     options = {"review_progress": review_progress} if review_progress is not None else {}
     answers = _generate(config, reference, instructions, **options)
@@ -1384,8 +1773,9 @@ def _prepare_ai_answers(config, reference, instructions, *, save_csv=False, revi
         from .generator import write_csv
 
         output = _available_path("gformbot-generated.csv")
-        write_csv(config, answers, output)
-        config._generated_artifacts = [output]
+        files = []
+        write_csv(config, answers, output, created_files=files)
+        config._generated_artifacts = (output.parent.resolve(), files)
         _info(f"CSV saved: {output.resolve()}")
     return answers
 
@@ -1395,6 +1785,7 @@ def _prepare_source(config, source):
 
     require_public_form(config)
     config._quality_warnings = []
+    config.__dict__.pop("_generated_artifacts", None)
     if source in {"fresh", "reference"}:
         steps = [lambda _: _reference_prompt(config, required=True)] if source == "reference" else []
         *reference, instructions = prompt_steps(
@@ -1579,9 +1970,39 @@ def _random_answers(config):
     return rows
 
 
+def _first_use(marker_name):
+    from .previews import index_path
+
+    marker = index_path().with_name(marker_name)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch(exist_ok=False)
+    except OSError:
+        return False
+    return True
+
+
+def _offer_star(config, total, finished):
+    if (
+        _INQUIRER
+        and finished is True
+        and total == getattr(config, "_requested_count", total)
+        and _first_use("star-prompt-seen")
+    ):
+        ctx = click.get_current_context(silent=True)
+        if wizard_navigation.get() and ctx is not None:
+            ctx.meta[_STAR_PROMPT] = True
+        else:
+            _print_star_prompt()
+
+
 def _wizard():
-    _print_banner()
+    if _INQUIRER and _first_use("welcome-seen"):
+        _print_welcome()
+    else:
+        _print_banner()
     _info("Arrow keys to choose, Enter to select, Backspace twice to go back.")
+    ctx = click.get_current_context(silent=True)
     while True:
         choices = [
             _choice("quick", "Quick submit"),
@@ -1589,10 +2010,12 @@ def _wizard():
             _choice("saved", _CONTINUE_BATCHES),
         ]
         try:
+            options = {"star_prompt": True} if ctx and ctx.meta.pop(_STAR_PROMPT, False) else {}
             task = _ask_select(
                 "Start",
                 choices + [_choice("more", "More options"), _choice("exit", "Exit")],
                 default="new",
+                **options,
             )
             if task == "exit":
                 return
@@ -1619,6 +2042,12 @@ def _resume_batch():
                 selected = SavedPreview(path, config, answers)
             else:
                 _info(f"Form: {selected.config.form_title or 'Untitled form'}")
+            try:
+                local = _matching_local_config(selected.config)
+            except (OSError, ValueError):
+                local = None
+            if local is not None:
+                selected.config.log_file = local.log_file
             _manage_batch(selected.config, selected.answers, selected.path)
         except PromptBack:
             continue
@@ -1687,13 +2116,6 @@ def _quick_submit():
 
 
 def _submission_mode():
-    from .submission_wave import MAX_IN_FLIGHT
-
-    ctx = click.get_current_context()
-    _info(
-        f"This setting applies until you exit. Parallel keeps up to {MAX_IN_FLIGHT} responses in flight. "
-        "Responses can arrive out of order."
-    )
     try:
         choice = _ask_select(
             "Submission mode",
@@ -1702,57 +2124,106 @@ def _submission_mode():
                 _choice("parallel", _PARALLEL_MODE),
                 _choice("back", "Back"),
             ],
-            default="parallel" if ctx.meta.get(_PARALLEL_SUBMISSION) else "serial",
+            default="parallel" if _parallel_enabled() else "serial",
         )
     except PromptBack:
         return
     if choice != "back":
-        ctx.meta[_PARALLEL_SUBMISSION] = choice == "parallel"
+        from .locking import file_lock
+        from .state import atomic_json
+
+        path = _submission_mode_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with file_lock(path, timeout=5):
+                atomic_json(path, {"mode": choice}, compact=True)
+        except OSError as exc:
+            raise ValueError(f"Could not save submission mode: {exc.strerror or exc}") from None
         _info(
             "Parallel submission selected." if choice == "parallel" else "One-at-a-time submission selected."
         )
 
 
 def _more_options():
-    viewed = None
+    choices = [
+        _choice("doctor", "Check setup"),
+        _choice("activity", "View recent activity"),
+        _choice("feedback", "Send feedback"),
+        _choice("back", "Back"),
+    ]
+    star_prompt = False
+    while True:
+        task = _ask_select("More options", choices, star_prompt=star_prompt)
+        star_prompt = False
+        if task == "back":
+            return
+        if task == "doctor":
+            _check_setup()
+        elif task == "activity":
+            try:
+                _activity_summary(_read_activity(DEFAULT_LOG_NAME, 20))
+            except (OSError, ValueError) as exc:
+                _info(f"Could not read recent activity: {exc}")
+        elif task == "feedback":
+            star_prompt = _send_feedback()
+
+
+def _show_feedback_wait(seconds):
+    if not seconds:
+        _info("Feedback is temporarily limited. Try again later.")
+        return
+    minutes, seconds = divmod(seconds, 60)
+    remaining = [f"{minutes} min"] if minutes else []
+    if seconds:
+        remaining.append(f"{seconds} sec")
+    _info(f"You can send feedback again in {' '.join(remaining)}.")
+
+
+def _send_feedback():
+    from uuid import uuid4
+
+    from .feedback import check_feedback, post_feedback, validate_message
+
     try:
-        while True:
-            choices = [
-                _choice("inspect", "View a form's questions"),
-                _choice("doctor", "Check setup"),
-                _choice("activity", "View recent activity"),
-                _choice("back", "Back"),
-            ]
-            options = {}
-            if viewed is not None and viewed.media:
-                choices.insert(1, _choice("media", _MEDIA_LINKS))
-                options["media"] = viewed
-            task = _ask_select("More options", choices, **options)
-            if task == "media":
-                console.print(_media_table(viewed, plain_links=True))
+        with console.status("Checking server connection...", spinner="dots", spinner_style="green"):
+            status, seconds = check_feedback()
+        if status == 429:
+            _show_feedback_wait(seconds)
+            return False
+        if status != 204:
+            _info("Could not check feedback availability. Try again later.")
+            return False
+
+        while message := _ask_text("Feedback (Enter to cancel)\n"):
+            try:
+                validate_message(message)
+                _, key = _api_settings()
+                if key is not None:
+                    key.guard(message)
+            except ValueError as exc:
+                _info(str(exc))
                 continue
-            _stop_media_discovery(viewed)
-            viewed = None
-            if task == "back":
-                return
-            if task == "inspect":
-                try:
-                    viewed = _run_inspect(_url_prompt())
-                except PromptBack:
+            break
+        if not message or not _ask_confirm("Send this feedback?"):
+            return False
+
+        request_id = str(uuid4())
+        while True:
+            with console.status("Sending feedback..."):
+                status, seconds = post_feedback(request_id, message)
+            if status == 204:
+                _info("Feedback sent. Thanks!")
+                return True
+            if status == 429:
+                _show_feedback_wait(seconds)
+            elif status == 0 or 500 <= status < 600:
+                if _ask_confirm("Could not confirm delivery. Retry?"):
                     continue
-                except ValueError as exc:
-                    console.print(Text(str(exc), style="yellow"))
-            elif task == "doctor":
-                _check_setup()
-            elif task == "activity":
-                try:
-                    _activity_menu()
-                except PromptBack:
-                    continue
-                except (OSError, ValueError) as exc:
-                    _info(f"Could not read recent activity: {exc}")
-    finally:
-        _stop_media_discovery(viewed)
+            else:
+                _info("The receiver could not accept your feedback.")
+            return False
+    except (PromptBack, EOFError, KeyboardInterrupt):
+        return False
 
 
 def _new_batch_wizard():
@@ -1798,7 +2269,7 @@ def _form_choices(config):
             options["media"] = config
         source = _ask_select("Where should the answers come from?", choices, default="generate", **options)
         if source == "media":
-            console.print(_media_table(config, plain_links=True))
+            _show_media_links(config)
             continue
         if source == "inspect":
             _show_form(config)
@@ -1828,7 +2299,7 @@ def _form_choices(config):
             continue
         if answers is None:
             continue
-        config.log_file = "gformbot-runs.csv"
+        config.log_file = DEFAULT_LOG_NAME
         target = _save_plan(config, answers, source=picked)
         try:
             _manage_batch(config, answers, target)
@@ -1838,12 +2309,54 @@ def _form_choices(config):
         return
 
 
-@click.group(invoke_without_command=True)
+class _HelpGroup(click.Group):
+    def format_help(self, ctx, formatter):
+        title = "Hey, need a hand?"
+        if not os.environ.get("NO_COLOR"):
+            title = click.style(title, fg="bright_cyan", bold=True)
+        formatter.write(title + "\n")
+        self.format_help_text(ctx, formatter)
+        self.format_epilog(ctx, formatter)
+        formatter.write_paragraph()
+        self.format_usage(ctx, formatter)
+        self.format_options(ctx, formatter)
+
+
+@click.group(
+    cls=_HelpGroup,
+    invoke_without_command=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
+    epilog=(
+        "Want to skip the menu? Send AI-generated answers or use your own CSV with one command.\n\n"
+        "\b\n"
+        '  gformbot generate "FORM_URL" -n 3\n'
+        '  gformbot generate "FORM_URL" --data answers.csv\n'
+        "\n"
+        "Replace FORM_URL with your link. Add --help after any command for more help."
+    ),
+)
 @click.version_option(__version__, prog_name="gformbot")
 @click.pass_context
 def cli(ctx):
-    """Prepare and submit Google Forms. No arguments starts the wizard."""
+    """Type gformbot and I'll help you make sample responses.
+    Have a public Google Form link ready for a form you're allowed to submit to.
+
+    Want to see the questions and review first? Pick Start a new form.
+
+    In a hurry? Pick Quick submit. I'll write and send the answers.
+
+    Interrupted? Continue batches picks up your saved work.
+
+    To see your current settings, choose Check setup under More options.
+    """
     if ctx.invoked_subcommand is None:
+        from .usage_reporting import schedule
+
+        if _INQUIRER:
+            from .updates import start_check
+
+            ctx.meta[_UPDATE_CHECK] = start_check()
+        schedule()
         token = wizard_navigation.set(True)
         try:
             _wizard()
@@ -1857,29 +2370,31 @@ def _response_options(function):
         click.option(
             "--date-order",
             type=click.Choice(["mdy", "dmy"]),
-            help="CSV dates: month/day/year or day/month/year.",
+            help="Tell me how to read your CSV dates: month first (mdy) or day first (dmy).",
         ),
         click.option(
             "-n",
             "--count",
             type=click.IntRange(1, 500),
-            help="Number of responses; uses saved settings or 1.",
+            help="How many responses? Skip this to use the saved count or start with 1.",
         ),
-        click.option("-m", "--message", default="", help="Extra instructions for AI answers."),
+        click.option(
+            "-m", "--message", default="", help="Tell the AI what your answers should sound like or include."
+        ),
         click.option(
             "--like",
             type=click.Path(exists=True, dir_okay=False),
-            help="Use a CSV as a guide for AI answers.",
+            help="Give the AI a CSV to use as an example.",
         ),
         click.option(
             "--data",
             type=click.Path(exists=True, dir_okay=False),
-            help="Use complete CSV rows or saved response JSON instead of AI.",
+            help="Bring your own answers in a CSV or a saved JSON plan.",
         ),
         click.option(
             "--quality",
             type=click.Path(exists=True, dir_okay=False),
-            help="JSON policy for exact fields, context, contact values and review.",
+            help="Use a JSON file to set your rules for answers and review.",
         ),
     ]
     for option in reversed(options):
@@ -1924,19 +2439,17 @@ def _command_answers(
     if data and clean_path(data).suffix.lower() not in {".csv", ".json"}:
         raise ValueError("--data needs a CSV file or saved response JSON.")
     current = _run_inspect(url, display=False)
-    config = current
-    if Path(DEFAULT_CONFIG_NAME).is_file():
-        previous = load_config(DEFAULT_CONFIG_NAME)
-        if schema_fingerprint(previous) == schema_fingerprint(current):
-            config = previous
-            config.instructions = current.instructions
+    config = _matching_local_config(current) or current
+    config.instructions = current.instructions
     config.requires_signin = current.requires_signin
     config.one_response = current.one_response
     config.email_collection = current.email_collection
     if date_order is not None:
         config.csv_date_order = date_order
     if data and clean_path(data).suffix.lower() == ".json":
+        log_file = config.log_file
         config, answers = _load_plan(data)
+        config.log_file = log_file
         if schema_fingerprint(config) != schema_fingerprint(current):
             raise ValueError("The saved responses belong to a different or changed form.")
         if config._instructions_known and config.instructions != current.instructions:
@@ -1988,9 +2501,27 @@ def _command_answers(
 @cli.command()
 @click.argument("url")
 @_response_options
-@click.option("--parallel", is_flag=True, help="Submit responses in parallel for this run (experimental).")
-def generate(url, count, message, like, data, date_order=None, quality=None, parallel=False):
-    """Generate answers and submit them automatically over HTTP."""
+@click.option(
+    "--parallel/--serial",
+    default=None,
+    help="Send several at a time or go one by one. Applies to this run.",
+)
+@click.option("--log-answers", is_flag=True, help="Keep this run's full answers in your local activity log.")
+def generate(
+    url, count, message, like, data, date_order=None, quality=None, parallel=None, log_answers=False
+):
+    """Make and send a batch.
+
+    Ready to submit? Give me your public form link and use -n to say how many
+    responses you want. Already have the answers? Use --data with your CSV or
+    saved JSON plan. I'll send them straight to your form.
+    """
+    from .usage_reporting import schedule
+
+    schedule()
+    ctx = click.get_current_context()
+    ctx.meta[_PARALLEL_SUBMISSION] = _saved_parallel_mode() if parallel is None else parallel
+    ctx.meta[_LOG_ANSWERS] = log_answers
     config, answers, path, owned = _command_answers(
         url,
         count,
@@ -2000,21 +2531,33 @@ def generate(url, count, message, like, data, date_order=None, quality=None, par
         date_order,
         quality=quality,
     )
-    if parallel:
-        click.get_current_context().meta[_PARALLEL_SUBMISSION] = True
     with _locked_submission(config, answers, path, interactive=False) as remaining:
+        if not owned:
+            _remember_plan(path)
         finished = _run_submit(config, answers=remaining, compact=True)
         _finish_plan(path, config._plan_digest, keep_files=not owned or finished is False)
-    if parallel and finished is False:
+    if remaining:
+        _offer_star(config, len(answers), finished)
+    if _parallel_enabled() and finished is False:
         raise click.ClickException(f"Some responses need attention. Open {_CONTINUE_BATCHES} from Start.")
 
 
 @cli.command()
 @click.argument("url", required=False)
 @_response_options
-@click.option("--resume", type=click.Path(exists=True, dir_okay=False), help="Continue a saved AI draft.")
+@click.option("--resume", type=click.Path(exists=True, dir_okay=False), help="Pick up from a saved AI draft.")
 def prepare(url, count, message, like, data, date_order=None, resume=None, quality=None):
-    """Create and save response JSON without filling or submitting the form."""
+    """Save a batch for later.
+
+    Want to make the batch now and send it another time? I'll save it as a JSON plan.
+    When you're ready to send it, here's what to run.
+
+    \b
+    gformbot generate "FORM_URL" --data "PLAN.json"
+    """
+    from .usage_reporting import schedule
+
+    schedule()
     if resume is not None:
         if count is not None or message or like or data or date_order:
             raise ValueError(
@@ -2051,7 +2594,7 @@ def _resume_generation(url, resume, *, evidence=None):
     from .locking import file_lock
 
     path = clean_path(resume).absolute()
-    with file_lock(path.with_name(path.name + ".resume")):
+    with file_lock(Draft.resume_lock_path(path)):
         draft = Draft.read(path)
         if url is None:
             _info(f"Form: {draft.config.form_title or 'Untitled form'}")
@@ -2071,7 +2614,11 @@ def _resume_generation(url, resume, *, evidence=None):
 @cli.command()
 @click.argument("file", required=False, type=click.Path(exists=True, dir_okay=False))
 def preview(file):
-    """List unfinished saved responses and open a file in its default application."""
+    """Open a saved plan.
+
+    Give me the JSON file or pick an unfinished plan from the list. I'll open it
+    in your usual app for JSON files.
+    """
     from .previews import available
 
     if file:
@@ -2148,8 +2695,68 @@ def _ask_api_field(message, validate, default=""):
             _info(str(exc))
 
 
-def _choose_api(current, key, vault=None):
-    from .api_options import PROVIDERS, ApiOptions, _endpoint_url, _reasoning_value, _validate_model
+def _choose_api_model(provider, models, default=""):
+    from .api_options import _validate_model
+
+    if models:
+        manual, back = object(), object()
+        recommended = next(iter(models))
+        model = _ask_select(
+            "Model",
+            [_choice(model, f"{model} (recommended)" if model == recommended else model) for model in models]
+            + [_choice(manual, "Enter a model ID manually"), _choice(back, "Back")],
+            default=recommended,
+        )
+        if model is back:
+            raise PromptBack
+        if model is not manual:
+            return model
+    return _ask_api_field(
+        "Model ID or deployment name", lambda value: _validate_model(provider, value), default
+    )
+
+
+def _choose_api_reasoning(provider, model, levels):
+    from .api_catalog import reasoning_levels
+    from .api_options import _reasoning_value
+
+    _info("Checking available reasoning levels...")
+    if levels is None:
+        levels = reasoning_levels(provider, model)
+    choice = _ask_select(
+        "Reasoning level",
+        [
+            _choice("default", "Use model default"),
+            *(_choice(level, level.capitalize()) for level in levels),
+            _choice("advanced", "Enter advanced settings"),
+            _choice("back", "Back"),
+        ],
+        default="default",
+    )
+    if choice == "back":
+        raise PromptBack
+    if choice == "default":
+        return ""
+    if choice != "advanced":
+        return choice
+
+    def validate(value):
+        level = _reasoning_value(provider, value)
+        if not isinstance(level, str):
+            return value
+        level = level.lower()
+        if level not in {"auto", "default", "none", "minimal", "low", "medium", "high", "xhigh", "max"}:
+            raise ValueError(
+                "Enter a reasoning level such as low, medium, or high, a token budget, or JSON options."
+            )
+        return level
+
+    return _ask_api_field("Reasoning level, token budget, or API options JSON (optional)", validate)
+
+
+def _choose_api(current, key):
+    from .api_catalog import CatalogError, discover_models
+    from .api_options import PROVIDERS, ApiOptions, _endpoint_url
 
     choice = _ask_select(
         "API provider",
@@ -2160,166 +2767,74 @@ def _choose_api(current, key, vault=None):
     if choice == "back":
         return None
     existing = current if current is not None and current.provider == choice else None
-    steps = []
+    endpoint = ""
     if not PROVIDERS[choice].url:
-        steps.append(
-            lambda _: _ask_api_field(
-                "Full HTTPS API endpoint",
-                lambda value: _endpoint_url(choice, value),
-                existing.endpoint if existing else "",
-            )
+        endpoint = _ask_api_field(
+            "Full HTTPS API endpoint",
+            lambda value: _endpoint_url(choice, value),
+            existing.endpoint if existing else "",
         )
-
-    def validate_reasoning(value):
-        level = _reasoning_value(choice, value)
-        if not isinstance(level, str):
-            return value
-        level = level.lower()
-        # JSON settings still accept provider-specific values and future effort names.
-        if level not in {
-            "auto",
-            "default",
-            "none",
-            "minimal",
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max",
-        }:
-            raise ValueError(
-                "Enter a reasoning level such as low, medium, or high, a token budget, or JSON options."
-            )
-        return level
-
-    steps.extend(
-        (
-            lambda _: _ask_api_field(
-                "Model ID or deployment name",
-                lambda value: _validate_model(choice, value),
-                existing.model if existing else "",
-            ),
-            lambda _: _ask_api_field(
-                "Reasoning level, token budget, or API options JSON (optional)", validate_reasoning
-            ),
-        )
-    )
-    *endpoint, model, reasoning = prompt_steps(*steps)
-    selected = ApiOptions(choice, model, reasoning=reasoning, endpoint=endpoint[0] if endpoint else "")
-    return _select_api_key(selected, current, key, vault)
-
-
-def _select_api_key(selected, current, key, vault):
-    from .api_vault import remember_profile
-
-    destination = urlsplit(selected.url).netloc
+    destination = endpoint or PROVIDERS[choice].url
     if key is not None:
-        key.guard(unquote(selected.url))
-    if selected.provider in {"custom", "custom-responses"} and not _ask_confirm(
-        f"Send API requests and your key to {selected.url}?"
+        key.guard(unquote(destination))
+    if choice in {"custom", "custom-responses"} and not _ask_confirm(
+        f"Send API requests and your key to {destination}?"
     ):
         return None
-    previous = key if current is not None and current.credential_scope == selected.credential_scope else None
-    saved = None
-    if vault is not None:
-        try:
-            saved = vault.load(selected)
-        except ValueError as exc:
-            _info(str(exc))
-    if saved is not None:
-        choices = [_choice("use", "Use saved key")]
-        if previous is not None:
-            choices.insert(0, _choice("keep", "Keep the current session key"))
-        action = _ask_select(
-            "API key",
-            [
-                *choices,
-                _choice("new", "Enter a new key"),
-                _choice("forget", "Forget saved key"),
-                _choice("back", "Back"),
-            ],
-            default="keep" if previous is not None else "use",
-        )
-        if action == "forget":
-            _forget_api_key(selected, vault)
-            return None
-        if action == "back":
-            return None
-    else:
-        action = "new"
-    _info(f"Your key will be sent to {destination} for AI requests. Usage can incur charges.")
-    selected_key = {"use": saved, "keep": previous}.get(action)
-    if action == "new":
-        selected_key = _read_api_key(previous if saved is None else None)
+    previous = key if existing is not None and existing.endpoint == endpoint else None
+    _info(
+        f"Your key is used for this session and sent to {urlsplit(destination).netloc}. "
+        "API usage can incur charges."
+    )
+    selected_key = _read_api_key(previous)
     if selected_key is None:
         return None
-    selected_key.guard(
-        json.dumps((selected.to_dict(), selected.reasoning_value, unquote(selected.url)), ensure_ascii=False)
-    )
-    if sys.platform == "win32" and vault is None:
-        _info(
-            'To remember keys on Windows, install the optional extra with python -m pip install "gformbot[vault]".'
+    selected_key.guard(unquote(destination))
+    _info("Checking available models...")
+    try:
+        models = discover_models(choice, endpoint, selected_key)
+    except CatalogError as exc:
+        _info(str(exc))
+        if exc.status == 401:
+            return None
+        models = {}
+    try:
+        model, reasoning = prompt_steps(
+            lambda _: _choose_api_model(choice, models, existing.model if previous is not None else ""),
+            lambda answers: _choose_api_reasoning(choice, answers[0], models.get(answers[0])),
         )
-    if (
-        action == "use"
-        or vault is not None
-        and _ask_confirm("Remember this API key in Windows Credential Manager?")
-    ):
-        try:
-            if action != "use":
-                vault.save(selected, selected_key)
-            remember_profile(selected)
-        except ValueError as exc:
-            _info(str(exc))
-            _info("API setup is active for this session.")
+    except PromptBack:
+        return None
+    selected = ApiOptions(choice, model, reasoning=reasoning, endpoint=endpoint)
+    settings = json.dumps(
+        (selected.to_dict(), selected.reasoning_value, unquote(selected.url)), ensure_ascii=False
+    )
+    if key is not None:
+        key.guard(settings)
+    selected_key.guard(settings)
     return selected, selected_key
 
 
-def _forget_api_key(profile, vault):
-    from .api_vault import clear_profile
-
-    if _ask_confirm(f"Forget the saved key for {profile.spec.label}?"):
-        vault.forget(profile)
-        current, _ = _api_settings()
-        if current is not None and current.credential_scope == profile.credential_scope:
-            click.get_current_context().meta.pop(_API_SETTINGS, None)
-        clear_profile(profile)
-        _info("Saved API key removed.")
-
-
 def _check_setup():
-    from .api_vault import last_profile, open_vault
-
     ctx = click.get_current_context()
-    vault = open_vault()
     while True:
         doctor.callback()
         current, key = _api_settings()
-        saved = last_profile() if vault is not None else None
         if current is None:
-            choices = [_choice("api", "Use my own API")]
+            choices = [_choice("api", "Connect an AI provider")]
         else:
             choices = [_choice("api", "Change API settings"), _choice("guest", "Use built-in generation")]
-        if saved is not None:
-            choices.insert(0, _choice("saved", f"Use saved API ({saved.spec.label})"))
-            choices.append(_choice("forget", "Forget saved API key"))
         choices.insert(0, _choice("submission", "Submission mode"))
         try:
-            action = _ask_select("Check setup", [*choices, _choice("back", "Back")], default="back")
+            action = _ask_select("Check setup", [*choices, _choice("back", "Back")], default="submission")
             if action == "back":
                 return
             if action == "submission":
                 _submission_mode()
             elif action == "guest":
                 ctx.meta.pop(_API_SETTINGS, None)
-            elif action == "forget":
-                _forget_api_key(saved, vault)
             else:
-                selection = (
-                    _select_api_key(saved, current, key, vault)
-                    if action == "saved"
-                    else _choose_api(current, key, vault)
-                )
+                selection = _choose_api(current, key)
                 if selection is not None:
                     ctx.meta[_API_SETTINGS] = selection
         except PromptBack:
@@ -2331,31 +2846,35 @@ def _check_setup():
 
 
 @cli.command()
-@click.option("--check", is_flag=True, help="Return an error if a required local prerequisite is missing.")
+@click.option("--check", is_flag=True, help="Exit with an error if a local requirement is missing.")
 def doctor(check=False):
-    """Check local prerequisites offline."""
+    """Check your setup.
+
+    Is something acting up? I'll show which AI provider and submission mode you're using,
+    and whether the required libraries and output folder are ready to use.
+    """
     import importlib.util
+
+    from . import file_picker
 
     table = Table(title="Setup", header_style="bold cyan")
     table.add_column("Check")
     table.add_column("Result")
     table.add_row("Python", sys.version.split()[0])
     table.add_row("Execution", "Direct HTTP")
-    ctx = click.get_current_context(silent=True)
-    table.add_row(
-        "Submission mode", _PARALLEL_MODE if ctx and ctx.meta.get(_PARALLEL_SUBMISSION) else _SERIAL_MODE
-    )
+    table.add_row("Submission mode", _PARALLEL_MODE if _parallel_enabled() else _SERIAL_MODE)
     api, key = _api_settings()
     table.add_row("AI provider", api.spec.label if api is not None else "ChatGPT guest")
     table.add_row("API key", "Set (this session)" if key is not None else "None")
     if api is not None:
         table.add_row("AI model", Text(api.model))
+        reasoning = api.reasoning_value
+        label = "Advanced settings" if isinstance(reasoning, dict) else str(reasoning)
+        table.add_row("Reasoning", Text(label if reasoning is not None else "Model default"))
     missing = []
     for module, label, required in (
         ("urllib3", "HTTP client", True),
         ("certifi", "TLS certificates", True),
-        ("tkinter", "File picker", False),
-        ("pyperclip", "Clipboard", False),
     ):
         present = importlib.util.find_spec(module) is not None
         if required and not present:
@@ -2364,6 +2883,13 @@ def doctor(check=False):
             label,
             "Available" if present else "Missing" if required else "Missing (optional)",
         )
+    clipboard = (
+        importlib.util.find_spec("pyperclip") is not None
+        if sys.platform == "win32"
+        else next(_clipboard_readers(), None) is not None
+    )
+    table.add_row("Clipboard", "Available" if clipboard else "Missing (optional)")
+    table.add_row("File picker", "Available" if file_picker.available() else "Paste a path")
     writable = os.access(Path.cwd(), os.W_OK)
     table.add_row("Output folder", "Writable" if writable else "Not writable")
     console.print(table)
@@ -2375,13 +2901,29 @@ def doctor(check=False):
 
 @cli.command("config")
 @click.argument("config_path", default=DEFAULT_CONFIG_NAME)
-@click.option("--show", is_flag=True)
-@click.option("--edit", is_flag=True)
-def config_cmd(config_path, show, edit):
-    """View or edit a saved form configuration."""
+@click.option("--show", is_flag=True, help="See the current form settings. This is also the default.")
+@click.option("--edit", is_flag=True, help="Open the settings file so you can edit it.")
+@click.option("--reset", "reset_settings", is_flag=True, help="Clear your saved form settings.")
+@click.option("--yes", is_flag=True, help="Use with --reset to skip the confirmation.")
+def config_cmd(config_path, show, edit, reset_settings, yes):
+    """See your form settings.
+
+    Run this on its own to read your settings. Use --edit to change them or --reset
+    to clear them.
+    """
     if show and edit:
         raise click.UsageError("Choose either --show or --edit.")
+    if reset_settings and (show or edit):
+        raise click.UsageError("Use --reset by itself.")
+    if yes and not reset_settings:
+        raise click.UsageError("--yes requires --reset.")
     path = clean_path(config_path)
+    if reset_settings:
+        from .local_cleanup import reset_config
+
+        if yes or click.confirm(f"Remove saved form settings at {path.absolute()}?"):
+            _info("Form settings reset." if reset_config(path) else "No saved form settings to reset.")
+        return
     if not path.is_file():
         raise ValueError(
             f"Config not found: {path}. Run gformbot prepare URL or create responses in the wizard first."
@@ -2467,6 +3009,9 @@ def _activity_details(row):
     for label, key in (("Result", "message"), ("Batch", "batch_id"), ("Form link", "form_url")):
         if row.get(key):
             console.print(Text(f"{label}: {row[key]}"))
+    if not row.get("answers"):
+        _info("Answers were not saved for this response.")
+        return
     try:
         answers = json.loads(row["answers"])
     except (ValueError, RecursionError):
@@ -2490,50 +3035,44 @@ def _activity_followups(log_path, last):
     display(Journal("").followups(log_path=log_path, last=last), _run_ui(), full=True)
 
 
-def _activity_menu():
-    from .logger import result_label, result_time
-
-    path, last = "gformbot-runs.csv", 20
-    rows = _read_activity(path, last)
-    _activity_summary(rows)
-    while True:
-        choices = [_choice("details", "View response details")] if rows else []
-        choice = _ask_select(
-            "Recent activity",
-            choices + [_choice("followups", "Form instructions and links"), _choice("back", "Back")],
-        )
-        if choice == "back":
-            return
-        if choice == "followups":
-            _activity_followups(path, last)
-            continue
-        try:
-            index = _ask_select(
-                "Which result?",
-                [
-                    _choice(
-                        i,
-                        f"{result_time(row)} · {result_label(row)} · Response {row['run']} · {_result_status(row)[0]}",
-                    )
-                    for i, row in enumerate(rows)
-                ]
-                + [_choice("back", "Back")],
-            )
-        except PromptBack:
-            continue
-        if index != "back":
-            _activity_details(rows[index])
-
-
 @cli.command()
-@click.argument("log_path", default="gformbot-runs.csv")
-@click.option("-n", "--last", default=20, type=click.IntRange(1, 500))
-@click.option("--followups", is_flag=True, help="Show saved form instructions and links.")
-@click.option("--details", is_flag=True, help="Include full answers and result details.")
-def log(log_path, last, followups, details):
-    """Show recent run results, newest first."""
+@click.argument("log_path", default=DEFAULT_LOG_NAME)
+@click.option(
+    "-n",
+    "--last",
+    default=20,
+    type=click.IntRange(1, 500),
+    help="How many recent results? I show 20 by default.",
+)
+@click.option("--followups", is_flag=True, help="See the form's instructions or links from after submission.")
+@click.option("--details", is_flag=True, help="See what happened and read any answers you chose to log.")
+@click.option("--clear", is_flag=True, help="Clear the activity in this log.")
+@click.option("--yes", is_flag=True, help="Use with --clear to skip the confirmation.")
+def log(log_path, last, followups, details, clear, yes):
+    """See your recent runs.
+
+    Looking for a past run? I'll show the newest activity first. Use --details
+    to see what happened in each run.
+    """
     if followups and details:
         raise click.UsageError("Choose either --followups or --details.")
+    if yes and not clear:
+        raise click.UsageError("--yes requires --clear.")
+    if clear:
+        from click.core import ParameterSource
+
+        from .logger import clear_activity
+
+        if (
+            followups
+            or details
+            or click.get_current_context().get_parameter_source("last") is not ParameterSource.DEFAULT
+        ):
+            raise click.UsageError("Use --clear without display options.")
+        if yes or click.confirm(f"Clear activity for {clean_path(log_path).absolute()}?"):
+            cleared = clear_activity(log_path)
+            _info("Activity cleared." if cleared else "No activity to clear.")
+        return
     if followups:
         _activity_followups(log_path, last)
         return
@@ -2543,6 +3082,56 @@ def log(log_path, last, followups, details):
             _activity_details(row)
     else:
         _activity_summary(rows)
+
+
+@cli.command()
+@click.option("--yes", is_flag=True, help="Reset your local data without asking you to confirm.")
+def reset(yes):
+    """Start fresh.
+
+    I'll ask before clearing your local activity, managed saved batches and preferences.
+    Submission recovery records stay so GFormBot can recognize answers it already sent.
+    """
+    from .local_cleanup import reset_config, reset_preferences
+    from .logger import clear_all_activity
+
+    if not yes and not click.confirm(
+        "Clear local activity, managed saved batches, and preferences? Submission recovery records are kept."
+    ):
+        return
+    path = Path(DEFAULT_CONFIG_NAME)
+    log_paths = [DEFAULT_LOG_NAME]
+    try:
+        if path.is_file() and (configured_log := load_config(path).log_file):
+            log_paths.append(configured_log)
+    except (OSError, ValueError):
+        pass
+    incomplete = False
+    try:
+        _, kept_logs = clear_all_activity(*log_paths)
+    except (OSError, ValueError) as exc:
+        incomplete = True
+        _info(f"Could not clear activity: {exc}")
+    else:
+        incomplete = bool(kept_logs)
+        for log_path in kept_logs:
+            _info(f"Could not clear activity file: {log_path}")
+    try:
+        incomplete |= bool(_clear_saved_batches())
+    except (OSError, ValueError) as exc:
+        incomplete = True
+        _info(f"Could not clear saved batches: {exc}")
+    try:
+        reset_config(path)
+    except (OSError, ValueError) as exc:
+        incomplete = True
+        _info(f"Could not reset form settings: {exc}")
+    _, kept_preferences = reset_preferences()
+    for preference in kept_preferences:
+        _info(f"Could not reset preference: {preference}")
+    if incomplete or kept_preferences:
+        raise click.ClickException("Reset was incomplete. Submission recovery records kept.")
+    _info("Local data cleared and default settings restored. Submission recovery records kept.")
 
 
 def main():

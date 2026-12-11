@@ -16,14 +16,55 @@
 
 ## Install and run
 
-You’ll need **Python 3.10 or newer**, an internet connection, and a public Google Form you own or have permission to use. Open Terminal or PowerShell and run:
+You’ll need **Python 3.10 or newer**, an internet connection, and a public Google Form you own or have permission to use.
 
-```sh
-python -m pip install --upgrade gformbot
-python -m gformbot
+### Windows
+
+Install Python, then open a new PowerShell window. [Python for Windows](https://www.python.org/downloads/windows/)
+
+```powershell
+py -m pip install --upgrade gformbot
+py -m gformbot
 ```
 
-Use `python3` on macOS or Linux, or `py` on Windows, if that’s how you normally run Python. Use the same interpreter for both lines. You can also run `gformbot` directly when the launcher is on your PATH.
+### macOS
+
+Set up pipx with Homebrew. [Install Homebrew](https://brew.sh/)
+
+```sh
+brew install pipx
+pipx ensurepath
+```
+
+Open a new Terminal window and run:
+
+```sh
+pipx install gformbot
+gformbot
+```
+
+### Linux
+
+Install pipx with your distro’s package manager.
+
+| Distro | Command |
+| --- | --- |
+| Ubuntu 24.04+ or Debian 12+ | `sudo apt update && sudo apt install pipx` |
+| Fedora | `sudo dnf install pipx` |
+| Arch Linux | `sudo pacman -S python-pipx` |
+
+Run `pipx ensurepath`, open a new terminal, and run:
+
+```sh
+pipx install gformbot
+gformbot
+```
+
+Clipboard detection uses `wl-clipboard` on Wayland or `xclip` on X11. You can always paste the link yourself.
+
+Run `gformbot` to open the guided menu. Choose **Start a new form** to paste your link and review answers before submitting. Run `gformbot --help` for a quick overview.
+
+When you open the menu, GFormBot checks PyPI in the background and shows an upgrade command if a newer release is available.
 
 ## Quick submit
 
@@ -38,10 +79,10 @@ Want to submit a bunch of responses quickly?
   <img src="https://raw.githubusercontent.com/yogeshkrishna/Gformbot_PublicRelease/master/readme/terminal.svg" alt="Quick submit example with a form link, five fictional event registrations, and no guide CSV." width="900">
 </p>
 
-**Prefer one command?** Replace `YOUR_RESPONDER_URL` with your form link.
+**Prefer one command?** Replace `YOUR_RESPONDER_URL` with your form link. On Windows, you can use `py -m gformbot` in place of `gformbot`.
 
 ```sh
-python -m gformbot generate "YOUR_RESPONDER_URL" -n 5 -m "Vary the fictional signups."
+gformbot generate "YOUR_RESPONDER_URL" -n 5 -m "Vary the fictional signups."
 ```
 
 <p align="center">
@@ -58,7 +99,7 @@ Choose **Start a new form** to see the form introduction and questions before ch
 | **Use my own answers** | You have a CSV or want to make one with your own AI tool. | Optionally copy a prompt tailored to the form, then choose a CSV. Read rows in order, shuffle them, or sample with repeats. |
 | **Pick answers randomly** | You want a mix of answers for choice-heavy forms. | Samples eligible choices. Use equal chances, patterns from a guide CSV, or weights you set. AI can fill remaining written and date fields if needed. |
 
-`--data` uses your supplied answers. `--like` uses a CSV as a guide for generating **new** answers. Scripted CSV imports read complete rows in order, so values from different people stay together. Choose **Start a new form** if you want to review the prepared batch before sending it.
+`--data` uses your supplied answers. `--like` uses a CSV as a guide for generating **new** answers. In the wizard, confirm a copied CSV path in green, paste it yourself, or browse with your system’s file picker. Scripted CSV imports read complete rows in order, so values from different people stay together. Choose **Start a new form** if you want to review the prepared batch before sending it.
 
 <details>
 <summary><strong>CSV and JSON formats</strong></summary>
@@ -75,11 +116,11 @@ Choose **Start a new form** to see the form introduction and questions before ch
 
 ### Use your own AI API
 
-Built-in generation uses ChatGPT’s guest service by default. To use your own key, choose **More options → Check setup → Use my own API**. Pick a provider and enter a text-generation model ID. You can also set a reasoning level, a token budget where supported, or JSON model options. Leave that field blank to use the model’s defaults.
+Built-in generation uses ChatGPT’s guest service by default. To use your own key, choose **More options → Check setup → Connect an AI provider**. Pick a provider, enter the key at the hidden prompt, then press Enter to select the recommended model or choose another. Select a reasoning level or use the model’s default. **Enter advanced settings** accepts a token budget or JSON options where supported.
 
-Choose OpenAI, Claude, Gemini, Groq, OpenRouter, xAI, DeepSeek, Mistral, Azure OpenAI, or Amazon Bedrock. For another service, select **Custom Chat Completions** or **Custom Responses**, enter its full OpenAI-compatible HTTPS endpoint, and confirm the destination before entering a key. Azure and Bedrock also ask for a resource endpoint.
+Choose OpenAI, Claude, Gemini, Groq, OpenRouter, xAI, DeepSeek, Mistral, Azure OpenAI, or Amazon Bedrock. When a catalog is unavailable, enter a model or deployment ID. For another service, select **Custom Chat Completions** or **Custom Responses**, enter its full OpenAI-compatible HTTPS endpoint, and confirm the destination before entering a key. Azure and Bedrock also ask for a resource endpoint.
 
-Key entry is hidden. By default, the key is usable for the current session. On Windows, `python -m pip install "gformbot[vault]"` enables **Remember this API key in Windows Credential Manager**. Next time, choose **Use saved API** under **Check setup**. **Forget saved API key** removes the last saved key, and **Use built-in generation** switches back to the default. Other platforms use session-only entry.
+GFormBot keeps one key in memory for the current session. Entering a new key replaces it, and **Use built-in generation** clears it.
 
 Drafts keep their model, settings, and endpoint, so resuming an API draft requires a key for that original provider and endpoint. The usual batch limits, validation, and repair steps apply. Each API request can count toward your provider’s usage or billing.
 
@@ -97,17 +138,17 @@ GFormBot works with **public Google Forms that accept anonymous responses**. It 
 The form must be open to responses without Google sign-in. Account-verified email, one-response-per-account settings, and file uploads are unsupported. Unknown controls or rules can prevent a route from running. Images and videos appear during inspection for you to review. If they matter to an AI answer, add observations in **Extra instructions** using the question numbers, such as `Q12: The arrow points left`.
 
 
-Media links appear in the terminal as they’re found. Click **Open image** or **Open video** in a terminal with mouse support. Choose **Show media links** to copy the direct URLs. Continuing to generation or leaving the form cancels discovery.
+Media links appear as they’re found. Click **Open image** or **Open video** once in a terminal with mouse support. Choose **Show media links** for the full list, where you can click a link, open it with Enter, or show the URLs to copy. Continuing to generation or leaving the form cancels discovery.
 
 
 ## Parallel submission
 
-To submit a prepared batch faster, choose **More options → Check setup → Submission mode → Parallel (experimental)**. The setting applies until you exit. GFormBot keeps up to 32 requests in flight, and responses can arrive out of order. One-at-a-time submission is the default.
+GFormBot starts in **Parallel** mode when you have no saved preference. It is experimental and responses can arrive out of order. To submit in order, choose **More options → Check setup → Submission mode → One at a time (safest, submits in order)**. GFormBot remembers your choice.
 
-For a scripted run, add `--parallel` to `generate`.
+Scripted runs use the same preference. Pass `--parallel` or `--serial` to override it for one run.
 
 ```sh
-gformbot generate "YOUR_RESPONDER_URL" --data answers.csv -n 200 --parallel
+gformbot generate "YOUR_RESPONDER_URL" --data answers.csv -n 200 --serial
 ```
 
 Connections can warm during review or near the end of Quick Submit validation. GFormBot checks the current form before sending.
@@ -122,15 +163,20 @@ GFormBot saves confirmed receipts as they arrive. If an outcome is uncertain, it
 | **Submission interrupted** | Open **Continue batches** and choose the batch by its progress and date. Confirmed responses are skipped. |
 | **A response needs checking** | Look in Google Forms or the linked sheet before choosing whether to retry. A lost connection can leave the result uncertain. |
 | **AI generation or quality review interrupted** | Open **Continue batches** to reuse saved work. If the wizard offers **Continue this batch**, you can also resume right there. |
-| **Looking for a receipt or instructions?** | Open **More options → View recent activity** from the folder you ran the batch in, or use `log --followups`. |
+| **Looking for recent results?** | Open **More options → View recent activity** from the folder you ran the batch in. |
+| **Looking for saved form instructions or links?** | Run `gformbot log --followups`. |
 
-GFormBot tracks submission outcomes in a local journal. Keep the original plan and journal when resuming. Files supplied as input and plans made with `prepare` are preserved. Temporary plans created for submission can be cleaned up after Google confirms the entire batch.
+GFormBot tracks submission outcomes in a local journal. Keep the original plan and journal when resuming. After a completed submission, GFormBot only removes temporary files it recorded creating on this installation. Input files, plans made with `prepare`, and unverified companion CSVs stay on disk.
 
-If an AI draft needs an additional media observation, save it in a JSON file such as `{"evidence":{"Q12":"The arrow points left"}}` and run `gformbot prepare --resume DRAFT.json --quality POLICY.json` with your actual file paths. You can review and submit the resulting plan from **Continue batches**.
+When you use a saved JSON plan, activity goes to `gformbot-runs.csv` in the current folder or to the log you configured locally for that form.
+
+Choose **Clear saved batches** under **Continue batches** to permanently delete the listed batch files, including prepared plans and listed copies. This also deletes eligible temporary batches and verified AI drafts in GFormBot’s drafts folder. GFormBot reports files it keeps because they are unreadable, changed, or in use. Unlisted backups, imported CSVs, and submission recovery records stay on disk.
+
+For a built-in AI draft that needs a media observation, save it in a JSON file such as `{"evidence":{"Q12":"The arrow points left"}}` and run `gformbot prepare --resume DRAFT.json --quality POLICY.json` with your actual file paths. You can review and submit the resulting plan from **Continue batches**. To resume a draft made with your own API, reconnect the original provider and endpoint in **Check setup**, then open it from **Continue batches** in the same session.
 
 ## Command guide
 
-Run these after `python -m gformbot` or `gformbot`. Add `--help` after a command to see its full usage.
+Run these after `gformbot` or `py -m gformbot` on Windows. Add `--help` after a command to see its full usage.
 
 | Command | What it does |
 | --- | --- |
@@ -141,16 +187,20 @@ Run these after `python -m gformbot` or `gformbot`. Add `--help` after a command
 | `generate "URL" --data "PLAN.json"` | Submit the plan’s remaining responses. |
 | `generate "URL" --like guide.csv -n 3` | Generate and submit three responses guided by a CSV. |
 | `doctor --check` | Check the local setup and output folder. |
-| `log --last 10` | Show recent outcomes. Use `--details` for full answers or `--followups` for directions and links. |
-| `config --show` / `config --edit` | Read or edit the saved form settings. |
+| `log --last 10` | Show recent outcomes. Use `--details` for diagnostics and any saved answers, or `--followups` for directions and links. |
+| `log --clear [LOG_PATH]` | Clear activity for the default log or a specific log, including its follow-ups. |
+| `config` / `config --edit` / `config --reset` | View, edit, or reset the saved form settings in this folder. |
+| `reset` | Clear known activity, managed batches and drafts, and preferences. Remove the saved form settings in this folder. |
 | `--version` | Show the installed version. |
 
 `-n` accepts 1–500. Without it, the command uses a matching saved count or defaults to one. A saved plan already has an exact count. For AI generation, `--quality POLICY.json` lets you set exact answers, allowed values, or rules for linked fields. For example, `{"fields":{"Q2":{"email_domain":"example.com","name_from":1}}}` derives the email in Q2 from the name in Q1 and uses a reserved test domain.
 
+Cleanup commands ask for confirmation. Use `--yes` in scripts. To clear older CSV logs from other folders, pass each path to `gformbot log --clear`. Confirmed and uncertain submission records are kept so that existing plan copies can still resume safely.
+
 ## Troubleshooting
 
-- **The terminal can’t find `gformbot`.** Run `python -m gformbot` with the same Python you used to install it.
-- **The file picker doesn’t open.** Paste the CSV path into the wizard. The picker itself needs Tk and a desktop session.
+- **The terminal can’t find `gformbot`.** On Windows, run `py -m gformbot`. If you installed with pipx, run `pipx ensurepath` and open a new terminal.
+- **The file picker doesn’t open.** Paste the CSV path into the wizard. Browsing requires a desktop session with a system file picker. On Linux, this uses the desktop portal.
 - **Google asks you to sign in.** Check the form’s publishing and access settings. The form must accept anonymous responses.
 - **A CSV answer was rejected.** Check the row and field in the error, then match the form’s option labels or date format exactly.
 - **AI generation paused.** The guest service can limit access. If you chose your own API, check model access, the key, and your provider quota. Reopen the saved draft or use a CSV.
@@ -160,7 +210,17 @@ Run these after `python -m gformbot` or `gformbot`. Add `--help` after a command
 
 Inspection and submission talk directly to Google over HTTPS. The visual response editor runs locally in your default browser. AI mode sends form text, instructions, and relevant guide or answer data to the active provider. Providers apply their own retention policies. CSV and saved-plan workflows can run without AI.
 
-Plans, drafts, activity logs, and the submission journal are local files and may contain answers or form details. Keep those files private and label synthetic responses when sharing results or combining them with real submissions.
+Activity logs save summaries by default. Add `--log-answers` to `gformbot generate` to save full answers for a debugging run. Local plans, drafts, and older or opted-in logs may contain full answers. Keep those files private and label synthetic responses when sharing results or combining them with real submissions.
+
+GFormBot automatically reports a random installation ID and a cumulative count of confirmed responses to its Cloudflare receiver. Reports omit form links, answers, files, and API keys. Reinstalling with the same local state keeps the same ID. Clearing that state creates a new ID on the next launch.
+
+To contact the maintainer, choose **More options → Send feedback**. Choosing **Send feedback** checks the cooldown using GFormBot’s random installation ID before asking you to type. If you confirm sending, GFormBot sends your text, that installation ID, and a random reference to prevent duplicate delivery.
+
+### Uninstall
+
+To clear known activity, temporary batches, and preferences, run `gformbot reset` first. Exports and submission recovery records stay on disk. Remove the app with `pipx uninstall gformbot`, `py -m pip uninstall gformbot` on Windows, or `python3 -m pip uninstall gformbot` for a pip install on macOS or Linux.
+
+If you used **Remember key** on Windows in an older release, remove the GFormBot entry under **Credential Manager → Windows Credentials → Generic Credentials**.
 
 ## Project links
 

@@ -46,11 +46,19 @@ class Journal:
         self.path = previews.index_path().with_name("runs.sqlite3")
 
     @contextmanager
-    def _connect(self):
+    def _database(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.path, timeout=10)
         try:
             connection.execute("PRAGMA synchronous=FULL")
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
+    @contextmanager
+    def _connect(self):
+        with self._database() as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS responses (batch TEXT NOT NULL, response INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(batch, response))"
             )
@@ -69,10 +77,16 @@ class Journal:
                 "log_path TEXT NOT NULL, form_url TEXT NOT NULL, form_title TEXT NOT NULL)"
             )
             connection.execute("CREATE INDEX IF NOT EXISTS wave_activity_log ON wave_activity(log_path)")
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+            connection.execute("CREATE TABLE IF NOT EXISTS activity_logs (path TEXT PRIMARY KEY)")
+            yield connection
+
+    @contextmanager
+    def _plan_storage(self):
+        with self._database() as connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS owned_plans (path TEXT PRIMARY KEY, batch TEXT NOT NULL, files TEXT NOT NULL)"
+            )
+            yield connection
 
     def states(self) -> dict[int, str]:
         if not self.path.exists():
@@ -86,6 +100,40 @@ class Journal:
                 )
         except (sqlite3.Error, OSError) as exc:
             raise ValueError(f"Cannot read submission journal {self.path}: {exc}") from exc
+
+    def record_plan_files(self, path: Path, files: list[dict]) -> None:
+        """Record outputs at creation. Remembering or importing a plan never grants ownership."""
+        try:
+            with self._plan_storage() as connection:
+                connection.execute(
+                    "INSERT INTO owned_plans (path, batch, files) VALUES (?, ?, ?) "
+                    "ON CONFLICT(path) DO UPDATE SET batch=excluded.batch, files=excluded.files",
+                    (str(path), self.identity, json.dumps(files)),
+                )
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot record saved batch files: {exc}") from exc
+
+    def plan_files(self, path: Path) -> list[dict] | None:
+        if not self.path.is_file():
+            return None
+        try:
+            with self._plan_storage() as connection:
+                record = connection.execute(
+                    "SELECT files FROM owned_plans WHERE path=? AND batch=?", (str(path), self.identity)
+                ).fetchone()
+            return json.loads(record[0]) if record else None
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot check saved batch files: {exc}") from exc
+
+    def forget_plan_files(self, path: Path) -> None:
+        try:
+            with self._plan_storage() as connection:
+                connection.execute(
+                    "DELETE FROM owned_plans WHERE path=? AND batch=?", (str(path), self.identity)
+                )
+        except (sqlite3.Error, OSError):
+            # The files are already gone. A leftover record is scoped to this path and batch.
+            pass
 
     def record_followups(self, response, observations, log_path, title):
         from .config import clean_path
@@ -107,6 +155,58 @@ class Journal:
                     for section, stage, block in observations
                 ),
             )
+
+    def register_activity_log(self, log_path) -> None:
+        """Remember a CSV destination once before a serial run starts."""
+        from .config import clean_path
+
+        try:
+            with self._connect() as connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO activity_logs VALUES(?)", (str(clean_path(log_path).resolve()),)
+                )
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot register submission activity: {exc}") from exc
+
+    @staticmethod
+    def activity_logs() -> set[Path]:
+        journal = Journal("")
+        if not journal.path.exists():
+            return set()
+        try:
+            with journal._connect() as connection:
+                return {
+                    Path(path)
+                    for (path,) in connection.execute(
+                        "SELECT path FROM activity_logs UNION SELECT log_path FROM wave_activity "
+                        "UNION SELECT log_path FROM followups"
+                    )
+                }
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot read saved activity locations: {exc}") from exc
+
+    @staticmethod
+    def clear_activity(log_path=None) -> int:
+        """Remove activity without resetting any response state or batch identity."""
+        from .config import clean_path
+
+        journal = Journal("")
+        if not journal.path.exists():
+            return 0
+        parameters = () if log_path is None else (str(clean_path(log_path).resolve()),)
+        suffix = " WHERE log_path=?" if parameters else ""
+        try:
+            with journal._connect() as connection:
+                connection.execute("PRAGMA secure_delete=ON")
+                removed = connection.execute("DELETE FROM wave_activity" + suffix, parameters).rowcount
+                removed += connection.execute("DELETE FROM followups" + suffix, parameters).rowcount
+                connection.execute(
+                    "DELETE FROM activity_logs WHERE path=?" if parameters else "DELETE FROM activity_logs",
+                    parameters,
+                )
+                return removed
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(f"Cannot clear saved submission activity: {exc}") from exc
 
     @staticmethod
     def read_wave_activity(log_path, last=20):
@@ -155,7 +255,7 @@ class Journal:
             for b, r, s, t, c, title in rows
         ]
 
-    def set(self, index: int, state: str, *, expected_content=None, check_current=None):
+    def set(self, index: int, state: str, *, expected_content=None, check_current=None, report=False):
         if state not in {"prepared", "reviewing", "attempted", "confirmed", "uncertain"}:
             raise ValueError("Unknown execution state.")
         try:
@@ -186,6 +286,10 @@ class Journal:
                     "INSERT INTO responses(batch,response,state) VALUES(?,?,?) ON CONFLICT(batch,response) DO UPDATE SET state=excluded.state",
                     (self.identity, index, state),
                 )
+                if report and state == "confirmed" and previous != ("confirmed",):
+                    from .usage_reporting import record_confirmations
+
+                    record_confirmations(connection, 1)
         except (sqlite3.Error, OSError) as exc:
             raise ValueError(f"Cannot save submission state; execution stopped: {exc}") from exc
 
@@ -241,7 +345,7 @@ class Journal:
             )
 
 
-def atomic_json(path: Path, payload: dict, *, compact=False):
+def atomic_json(path: Path, payload: dict, *, compact=False, buffered=False):
     """Flush before replacement so a process interruption keeps a valid document."""
     import os
     import tempfile
@@ -250,13 +354,15 @@ def atomic_json(path: Path, payload: dict, *, compact=False):
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
             temporary = Path(handle.name)
-            json.dump(
-                payload,
-                handle,
-                ensure_ascii=False,
-                indent=None if compact else 2,
-                separators=(",", ":") if compact else None,
-            )
+            options = {
+                "ensure_ascii": False,
+                "indent": None if compact else 2,
+                "separators": (",", ":") if compact else None,
+            }
+            if buffered:
+                handle.write(json.dumps(payload, **options))
+            else:
+                json.dump(payload, handle, **options)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -281,7 +387,7 @@ class Session:
                 "The saved preview changed while you were reviewing it. Reopen it before running."
             )
         payload = json.loads(snapshot.decode("utf-8-sig"))
-        lock_path = previews.index_path().with_name("submission-locks") / batch_id(payload)
+        lock_path = previews.submission_lock_path(batch_id(payload))
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with ExitStack() as stack:
             try:
@@ -324,7 +430,7 @@ class Session:
             self._save()
 
     def reconcile(self, index: int, submitted: bool):
-        self.journal.set(index, "confirmed" if submitted else "prepared")
+        self.journal.set(index, "confirmed" if submitted else "prepared", report=submitted)
         self.outcomes[index] = "confirmed" if submitted else "prepared"
         if submitted:
             self.confirmed.add(index)
@@ -386,7 +492,7 @@ class Session:
     def settle_wave(self, outcomes, *, activity=(), followups=()):
         """Commit outcomes, activity and confirmation details in one durable transaction.
 
-        Activity rows: (original, status, message, answers_json, log_path, form_url, title).
+        Activity rows: (original, status, message, answers_json or blank, log_path, form_url, title).
         Follow-up rows: (original, section, stage, block, log_path, title).
         """
         from collections.abc import Mapping
@@ -423,7 +529,7 @@ class Session:
                 or original not in settled
                 or status != statuses[settled[original]]
                 or not all(isinstance(value, str) for value in (message, answers, url, title))
-                or not isinstance(json.loads(answers), dict)
+                or (answers and not isinstance(json.loads(answers), dict))
             ):
                 raise ValueError("Submission activity does not match the settled response.")
             saved_activity.append(
@@ -476,6 +582,9 @@ class Session:
                 connection.executemany(
                     "INSERT OR IGNORE INTO followups VALUES(?,?,?,?,?,?,?)", saved_followups
                 )
+                from .usage_reporting import record_confirmations
+
+                record_confirmations(connection, sum(outcome == "confirmed" for outcome in settled.values()))
         except (sqlite3.Error, OSError) as exc:
             raise ValueError(f"Cannot save submission outcomes; execution stopped: {exc}") from exc
         self.outcomes.update(settled)
@@ -502,7 +611,7 @@ class Session:
     def confirm(self, local_index: int):
         original = self.ids[local_index - 1]
         # The journal must survive a subsequent CSV log or plan-file write failure.
-        self.journal.set(original, "confirmed")
+        self.journal.set(original, "confirmed", report=True)
         self.outcomes[original] = "confirmed"
         self.confirmed.add(original)
         self._save()

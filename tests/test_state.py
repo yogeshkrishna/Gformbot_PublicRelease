@@ -12,7 +12,7 @@ from gformbot.state import Journal, Session, UncertainSubmission, batch_id
 
 
 @pytest.fixture
-def saved(tmp_path, monkeypatch):
+def saved(tmp_path, monkeypatch, serial_mode):
     monkeypatch.chdir(tmp_path)
     c = RunConfig(
         "https://docs.google.com/forms/d/e/test/viewform",
@@ -211,21 +211,68 @@ def test_missing_retention_policy_preserves_identity_progress_and_uncertainty(sa
     assert current.journal.states() == {1: "confirmed", 2: "attempted"}
 
 
-def test_log_failure_after_success_keeps_confirmed_progress(saved, monkeypatch):
+@pytest.mark.parametrize(
+    ("failed_save", "message"),
+    [
+        ("activity", "Response 1 submitted. Could not save the activity log"),
+        ("plan", "Response 1 submitted and recorded. Could not save the batch file"),
+        ("journal", "Google accepted response 1. Could not record the confirmation"),
+    ],
+)
+def test_local_save_failure_after_acceptance_reports_the_actual_outcome(
+    saved, monkeypatch, failed_save, message
+):
+    from gformbot import state
+
     c, answers, path = setup_runner(saved, monkeypatch)
+    sent = []
 
     def accepted(self, answer, *, before_submit, **kwargs):
         before_submit()
+        sent.append(answer)
         return True, "submitted"
 
+    def disk_full(*args, **kwargs):
+        raise OSError("disk full")
+
+    if failed_save == "activity":
+        monkeypatch.setattr(logger, "log_result", disk_full)
+    elif failed_save == "plan":
+        write = state.atomic_json
+
+        def fail_plan(target, payload, **kwargs):
+            if payload.get("submitted_indices"):
+                disk_full()
+            return write(target, payload, **kwargs)
+
+        monkeypatch.setattr(state, "atomic_json", fail_plan)
+    else:
+        record = Journal.set
+
+        def fail_confirm(journal, index, outcome, **kwargs):
+            if outcome == "confirmed":
+                disk_full()
+            return record(journal, index, outcome, **kwargs)
+
+        monkeypatch.setattr(Journal, "set", fail_confirm)
+
     monkeypatch.setattr(transport.Client, "submit", accepted)
-    monkeypatch.setattr(logger, "log_result", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
-    with pytest.raises(ValueError, match="disk full"):
+    with pytest.raises(ValueError, match="disk full") as error:
         cli._run_submit(c, answers=answers)
+    assert message in str(error.value)
+    assert sent == [answers[0]]
     restored, rows = cli._load_plan(path)
-    assert restored._submitted_indices == [1]
-    assert cli._track_plan(restored, rows, path, digest(path)) == [answers[1]]
-    assert restored._session.ids == [2]
+    if failed_save == "journal":
+        assert "Check the form before retrying" in str(error.value)
+        assert restored._submitted_indices == []
+        assert restored._outcomes == {1: "attempted"}
+        with pytest.raises(UncertainSubmission):
+            cli._track_plan(restored, rows, path, digest(path), interactive=False)
+    else:
+        assert "1/2 submitted" in str(error.value)
+        assert restored._submitted_indices == [1]
+        assert cli._track_plan(restored, rows, path, digest(path)) == [answers[1]]
+        assert restored._session.ids == [2]
 
 
 def test_copied_stale_plan_uses_shared_confirmations(saved):

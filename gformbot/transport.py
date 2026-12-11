@@ -167,7 +167,8 @@ class Client:
             requested = clean_url(config.url)
             for _ in range(6):
                 status, headers, document = self._request("GET", requested)
-                raise_for_access(document, requested, status)
+                if status != 200:
+                    raise_for_access(document, requested, status)
                 if status in {301, 302, 303, 307, 308} and headers.get("Location"):
                     requested = clean_url(urljoin(requested, headers["Location"]))
                     continue
@@ -176,7 +177,12 @@ class Client:
                 raise ValueError("Too many form redirects; check the responder link.")
             if status != 200:
                 raise ValueError(f"Could not read the public form (HTTP {status}).")
-            self.url = clean_url(requested, allow_short=False)
+            try:
+                self.url = clean_url(requested, allow_short=False)
+            except ValueError:
+                # A short link can return an access page instead of redirecting.
+                raise_for_access(document, requested, status)
+                raise
             current = parse_form_html(document, self.url)
             require_public_form(current)
             if schema_fingerprint(current) != (expected_fingerprint or schema_fingerprint(config)):

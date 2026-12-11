@@ -82,10 +82,17 @@ def saved_plan(commands, tmp_path, *, submitted=()):
 
 
 def test_public_help_has_only_the_streamlined_commands():
-    assert set(cli.cli.commands) == {"generate", "prepare", "preview", "config", "log", "doctor"}
+    assert set(cli.cli.commands) == {"generate", "prepare", "preview", "config", "log", "doctor", "reset"}
     result = invoke("--help")
     assert result.exit_code == 0
     assert all(name in result.output for name in ("generate", "prepare", "preview", "doctor"))
+    assert result.output.startswith("Hey, need a hand?")
+    assert "Type gformbot and I'll help" in result.output
+    assert result.output.index("Start a new form") < result.output.index("Usage:")
+    assert "Start a new form" in result.output and "Quick submit" in result.output
+    assert "Continue batches" in result.output and 'gformbot generate "FORM_URL" -n 3' in result.output
+    assert invoke("-h").output == result.output
+    assert "--log-answers" in invoke("generate", "-h").output
 
 
 def test_doctor_http_execution_reports_local_requirements():
@@ -139,7 +146,9 @@ def run_quick(commands, monkeypatch, count, *, guide=None, instructions=""):
     cli._quick_submit()
 
 
-def test_quick_submit_uses_fresh_wizard_configuration_and_sends_the_full_batch(commands, monkeypatch):
+def test_quick_submit_uses_fresh_wizard_configuration_and_sends_the_full_batch(
+    commands, monkeypatch, serial_mode
+):
     saved = copy.deepcopy(commands.config)
     saved.questions[0].fixed_value = "A"
     save_config(saved, cli.DEFAULT_CONFIG_NAME)
@@ -167,7 +176,7 @@ def test_generation_rejects_empty_or_duplicate_observations(message):
         cli._media_instructions(message)
 
 
-def test_interrupted_quick_submit_resumes_only_unsent_rows(commands, monkeypatch):
+def test_interrupted_quick_submit_resumes_only_unsent_rows(commands, monkeypatch, serial_mode):
     accepted = [*profiles(), {1: "B", 2: "Third response"}]
     monkeypatch.setattr(cli, "_generate", lambda *args, **kwargs: accepted)
 
@@ -418,6 +427,86 @@ def test_json_data_preserves_exact_pending_profiles_without_ai(commands, tmp_pat
         assert not commands.filled
 
 
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("embedded", ["absolute", "relative", "invalid"])
+def test_imported_plan_uses_local_activity_path(commands, tmp_path, monkeypatch, configured, embedded):
+    from gformbot.logger import log_result
+
+    path = saved_plan(commands, tmp_path)
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    path = path.rename(downloads / path.name)
+    payload = json.loads(path.read_bytes())
+    foreign_log = downloads / "foreign.csv"
+    payload["config"]["run_settings"]["log_file"] = {
+        "absolute": str(foreign_log),
+        "relative": foreign_log.name,
+        "invalid": None,
+    }[embedded]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    if configured:
+        config = copy.deepcopy(commands.config)
+        config.log_file = "my-activity.csv"
+        save_config(config, cli.DEFAULT_CONFIG_NAME)
+
+    preview, _ = cli._load_plan(path)
+    assert Path(preview.log_file).absolute() == tmp_path / "gformbot-runs.csv"
+    submit = cli._run_submit
+
+    def record(config, **options):
+        log_result(config.log_file, 1, None, True, "Synthetic confirmation")
+        return submit(config, **options)
+
+    monkeypatch.setattr(cli, "_run_submit", record)
+    result = invoke("generate", commands.config.url, "--data", str(path))
+    assert result.exit_code == 0, result.exception
+    expected = tmp_path / ("my-activity.csv" if configured else "gformbot-runs.csv")
+    [(used, _)] = commands.filled
+    assert Path(used.log_file).absolute() == expected
+    assert Path(cli.load_config(cli.DEFAULT_CONFIG_NAME).log_file) == expected
+    assert "Synthetic confirmation" in expected.read_text(encoding="utf-8")
+    assert not foreign_log.exists() and not (tmp_path / foreign_log.name).exists()
+
+
+def test_continue_batch_keeps_matching_local_log_path(commands, tmp_path, monkeypatch):
+    path = saved_plan(commands, tmp_path)
+    config, answers = cli._load_plan(path)
+    local = copy.deepcopy(commands.config)
+    local.log_file = "local-activity.csv"
+    save_config(local, cli.DEFAULT_CONFIG_NAME)
+    monkeypatch.setattr(cli, "_select_saved_preview", lambda: cli.SavedPreview(path, config, answers))
+    destinations = []
+    monkeypatch.setattr(cli, "_manage_batch", lambda config, *args: destinations.append(config.log_file))
+    cli._resume_batch()
+    assert destinations == [str(tmp_path / "local-activity.csv")]
+
+
+def test_interrupted_explicit_plan_returns_to_continue_batches_after_clearing(
+    commands, tmp_path, monkeypatch
+):
+    from gformbot.local_cleanup import clear_batches
+
+    path = saved_plan(commands, tmp_path)
+    payload = json.loads(path.read_bytes())
+    payload.pop("owner_path")
+    payload["cleanup_on_success"] = True
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert clear_batches() == (0, 0, 1)
+    assert cli._saved_batches() == ([], 0)
+
+    def interrupted(config, **kwargs):
+        config._record_submission(1)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_run_submit", interrupted)
+    assert invoke("generate", commands.config.url, "--data", str(path)).exit_code != 0
+    [(_, saved)], unreadable = cli._saved_batches()
+    assert unreadable == 0 and saved.path == path
+    assert saved.config._submitted_indices == [1]
+    assert clear_batches() == (0, 0, 1) and path.is_file()
+
+
 @pytest.mark.parametrize("outcome", ["attempted", "reviewing", "uncertain"])
 def test_uncertain_saved_submission_stops_without_menu_even_in_a_terminal(
     commands, tmp_path, monkeypatch, outcome
@@ -529,6 +618,128 @@ def test_preview_refuses_non_plan_json(commands, tmp_path):
 def test_config_refuses_conflicting_actions():
     result = invoke("config", "--show", "--edit")
     assert result.exit_code == 2 and "Choose either --show or --edit" in result.output
+
+
+def test_config_reset_confirms_and_removes_settings(commands, tmp_path):
+    path = tmp_path / "gformbot_config.yaml"
+    save_config(commands.config, path)
+    result = CliRunner().invoke(cli.cli, ["config", "--reset"], input="n\n")
+    assert result.exit_code == 0 and path.is_file()
+    assert invoke("config", "--reset", "--yes").exit_code == 0
+    assert not path.exists()
+
+    custom = tmp_path / "different form.yaml"
+    unrelated = tmp_path / "notes.yaml"
+    save_config(commands.config, custom)
+    unrelated.write_text("notes: keep this\n", encoding="utf-8")
+    assert invoke("config", "--reset", "--yes", str(custom)).exit_code == 0
+    assert not custom.exists() and unrelated.is_file()
+    assert invoke("config", "--reset", "--yes", str(custom)).exit_code == 0
+
+
+def test_generate_defaults_to_parallel_and_respects_saved_mode_and_overrides(commands, monkeypatch):
+    modes = []
+    monkeypatch.setattr(cli, "_run_submit", lambda *a, **kw: modes.append(cli._parallel_enabled()) or True)
+    for flags in ([], ["--serial"], []):
+        result = invoke("generate", commands.config.url, *flags)
+        assert result.exit_code == 0, result.exception
+    monkeypatch.setattr(cli, "_ask_select", lambda *a, **kw: "serial")
+    cli._submission_mode()
+    for flags in ([], ["--parallel"], []):
+        result = invoke("generate", commands.config.url, *flags)
+        assert result.exit_code == 0, result.exception
+    assert modes == [True, False, True, False, True, False]
+
+
+def test_log_clear_preserves_recovery_and_other_logs(commands):
+    from gformbot.logger import log_result
+
+    path = saved_plan(commands, Path.cwd())
+    identity = batch_id(json.loads(path.read_text(encoding="utf-8")))
+    journal = Journal(identity)
+    journal.set(1, "confirmed")
+    journal.set(2, "uncertain")
+    for filename in ("gformbot-runs.csv", "other.csv"):
+        log_result(filename, 1, {2: "Test response detail"}, True, "Submitted", batch_id=identity)
+    assert invoke("log", "--clear", "--yes").exit_code == 0
+    assert not Path("gformbot-runs.csv").exists()
+    assert Path("other.csv").exists()
+    assert journal.states() == {1: "confirmed", 2: "uncertain"}
+    assert invoke("log", "--clear", "--yes", "other.csv").exit_code == 0
+    assert not Path("other.csv").exists()
+    empty = invoke("log", "--clear", "--yes", "other.csv")
+    assert empty.exit_code == 0 and "No activity to clear" in empty.output
+
+
+def test_full_reset_restores_defaults_and_keeps_imports_exports_and_recovery(commands, tmp_path, serial_mode):
+    from gformbot.logger import log_result
+
+    owned = cli._save_plan(commands.config, [{1: "A", 2: "Generated answer"}])
+    export = saved_plan(commands, tmp_path)
+    imported = tmp_path / "incoming.csv"
+    imported.write_text("Choice,Reason\nA,An input\n", encoding="utf-8")
+    journal = Journal(batch_id(json.loads(owned.read_text(encoding="utf-8"))))
+    journal.set(1, "uncertain")
+    config = Path("gformbot_config.yaml")
+    save_config(commands.config, config)
+    log_result("gformbot-runs.csv", 1, None, False, "Needs checking", uncertain=True)
+    cancelled = CliRunner().invoke(cli.cli, ["reset"], input="n\n")
+    assert cancelled.exit_code == 0 and owned.exists() and not cli._saved_parallel_mode()
+    result = invoke("reset", "--yes")
+    assert result.exit_code == 0, result.exception
+    assert not owned.exists() and not config.exists() and not Path("gformbot-runs.csv").exists()
+    assert cli._saved_parallel_mode()
+    assert export.exists() and imported.exists()
+    assert journal.states() == {1: "uncertain"}
+    assert invoke("reset", "--yes").exit_code == 0
+
+
+def test_reset_removes_malformed_preferences_and_restores_the_actual_default(commands):
+    from gformbot import previews
+
+    state = previews.index_path().parent
+    state.mkdir()
+    paths = [state / name for name in ("submission-mode.json", "api-profile.json")]
+    for path in paths:
+        path.write_text("{broken", encoding="utf-8")
+    assert not cli._saved_parallel_mode()
+    result = invoke("reset", "--yes")
+    assert result.exit_code == 0, result.output
+    assert not any(path.exists() for path in paths)
+    assert cli._saved_parallel_mode()
+
+
+def test_reset_clears_remaining_data_and_reports_failed_cleanup(commands, tmp_path, monkeypatch, capsys):
+    from gformbot import logger, previews
+
+    path = cli._save_plan(commands.config, [{1: "A", 2: "Generated answer"}])
+    config = tmp_path / cli.DEFAULT_CONFIG_NAME
+    save_config(commands.config, config)
+    state = previews.index_path().parent
+    blocked = state / "api-profile.json"
+    mode = state / "submission-mode.json"
+    blocked.write_text("{broken", encoding="utf-8")
+    mode.write_text('{"mode":"serial"}', encoding="utf-8")
+    unlink = type(blocked).unlink
+
+    def fail_one(candidate, *args, **kwargs):
+        if candidate == blocked:
+            raise PermissionError("test preference permission failure")
+        return unlink(candidate, *args, **kwargs)
+
+    def unavailable(*args):
+        raise ValueError("test activity index failure")
+
+    monkeypatch.setattr(type(blocked), "unlink", fail_one)
+    monkeypatch.setattr(logger, "clear_all_activity", unavailable)
+    result = invoke("reset", "--yes")
+    assert result.exit_code == 1
+    output = result.output + capsys.readouterr().out
+    assert "test activity index failure" in output
+    assert "api-profile.json" in "".join(output.splitlines())
+    assert "Reset was incomplete" in output
+    assert blocked.exists()
+    assert not path.exists() and not config.exists() and not mode.exists()
 
 
 def test_recent_activity_shows_uncertainty_and_hides_answers_by_default(commands):

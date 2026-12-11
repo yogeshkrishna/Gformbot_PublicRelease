@@ -160,7 +160,7 @@ def test_failed_csv_validation_keeps_no_partial_output(tmp_path):
     config = RunConfig(URL, questions=[QuestionConfig(1, "Name", "text", True)])
     target = tmp_path / "invalid.csv"
     with pytest.raises(ValueError, match="required answer"):
-        write_csv(config, [{1: ""}], target)
+        write_csv(config, [{1: "Valid"}, {1: ""}], target)
     assert not target.exists()
     assert not list(tmp_path.glob("*.tmp"))
 
