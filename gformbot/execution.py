@@ -77,7 +77,7 @@ class Runner:
         c = self.config
         self.answers = [validate_answer(c, answer, routing=c._routing) for answer in self.answers]
 
-    def _submit_one(self, client, index, answer):
+    def _submit_one(self, client, index, answer, *, claim=None):
         observations = []
         original, url = self.original(index), self.config.url
 
@@ -95,7 +95,9 @@ class Runner:
 
         def before_submit():
             save_observations()
-            if self.session:
+            if claim is not None:
+                claim()
+            elif self.session:
                 self.session.before_submit(index)
 
         try:

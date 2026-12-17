@@ -34,7 +34,11 @@ def _delete_plan(path, expected, payload, *, temporary, selected):
     with file_lock(lock), file_lock(path):
         if not _readable(path) or path.resolve() != path or digest(path) != expected:
             raise ValueError("The saved batch changed before it could be removed.")
+        from .scheduled import require_available
+
         journal = Journal(identity)
+        with journal._database() as connection:
+            require_available(connection, identity)
         files = journal.plan_files(path) if temporary else None
         if files is None and not selected:
             return False
@@ -105,7 +109,11 @@ def clear_batches(*, displayed=None):
             try:
                 lock.parent.mkdir(parents=True, exist_ok=True)
                 locks.enter_context(file_lock(lock))
-            except OSError:
+                from .scheduled import require_available
+
+                with Journal(lock.name)._database() as connection:
+                    require_available(connection, lock.name)
+            except (OSError, ValueError):
                 skipped += len(paths)
             else:
                 forget.update(paths)

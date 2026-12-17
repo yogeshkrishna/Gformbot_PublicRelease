@@ -255,7 +255,16 @@ class Journal:
             for b, r, s, t, c, title in rows
         ]
 
-    def set(self, index: int, state: str, *, expected_content=None, check_current=None, report=False):
+    def set(
+        self,
+        index: int,
+        state: str,
+        *,
+        expected_content=None,
+        check_current=None,
+        report=False,
+        schedule_token=None,
+    ):
         if state not in {"prepared", "reviewing", "attempted", "confirmed", "uncertain"}:
             raise ValueError("Unknown execution state.")
         try:
@@ -282,6 +291,10 @@ class Journal:
                         )
                 if check_current is not None:
                     check_current()
+                if state == "attempted":
+                    from .scheduled import require_available
+
+                    require_available(connection, self.identity, schedule_token, before_send=True)
                 connection.execute(
                     "INSERT INTO responses(batch,response,state) VALUES(?,?,?) ON CONFLICT(batch,response) DO UPDATE SET state=excluded.state",
                     (self.identity, index, state),
@@ -293,10 +306,13 @@ class Journal:
         except (sqlite3.Error, OSError) as exc:
             raise ValueError(f"Cannot save submission state; execution stopped: {exc}") from exc
 
-    def bind(self, payload):
+    def bind(self, payload, *, schedule_token=None):
+        from .scheduled import require_available
+
         signature = _content_digest(payload)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            require_available(connection, self.identity, schedule_token, payload=payload)
             previous = connection.execute(
                 "SELECT content FROM batches WHERE batch=?", (self.identity,)
             ).fetchone()
@@ -316,6 +332,9 @@ class Journal:
             raise ValueError("Choose an existing response number.")
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            from .scheduled import require_available
+
+            require_available(connection, self.identity)
             bound = connection.execute(
                 "SELECT content FROM batches WHERE batch=?", (self.identity,)
             ).fetchone()
@@ -377,12 +396,15 @@ class Session:
 
     @classmethod
     @contextmanager
-    def open_for_submission(cls, path: Path, expected_digest: str):
+    def open_for_submission(cls, path: Path, expected_digest: str | None, *, schedule_token=None):
         """Own a stable batch identity across reconciliation, submission and cleanup."""
         from .locking import FileLockError, file_lock
 
         snapshot = path.read_bytes()
-        if hashlib.sha256(snapshot).hexdigest() != expected_digest:
+        actual_digest = hashlib.sha256(snapshot).hexdigest()
+        if expected_digest is None and schedule_token is not None:
+            expected_digest = actual_digest
+        if actual_digest != expected_digest:
             raise ValueError(
                 "The saved preview changed while you were reviewing it. Reopen it before running."
             )
@@ -394,9 +416,9 @@ class Session:
                 stack.enter_context(file_lock(lock_path))
             except FileLockError as exc:
                 raise ValueError("This batch is already running in another GFormBot session.") from exc
-            yield cls(path, payload, expected_digest)
+            yield cls(path, payload, expected_digest, schedule_token=schedule_token)
 
-    def __init__(self, path: Path, payload: dict, expected_digest: str):
+    def __init__(self, path: Path, payload: dict, expected_digest: str, *, schedule_token=None):
         from .artifacts import digest
 
         self.path = path
@@ -409,9 +431,11 @@ class Session:
         self.identity = batch_id(payload)
         self.signature = _content_digest(payload)
         self.journal = Journal(self.identity)
-        self.journal.bind(payload)
+        self.journal.bind(payload, schedule_token=schedule_token)
         self.confirmed = set(payload.get("submitted_indices", []))
         self.outcomes = self.journal.states()
+        if schedule_token is not None and any(self.outcomes.get(i) != "confirmed" for i in self.confirmed):
+            raise ValueError("Saved receipts for this scheduled batch changed. Check them before retrying.")
         for index in self.confirmed:
             if self.outcomes.get(index) != "confirmed":
                 self.journal.set(index, "confirmed")
@@ -437,13 +461,14 @@ class Session:
             self.ids.remove(index)
         self._save()
 
-    def before_submit(self, local_index: int):
+    def before_submit(self, local_index: int, *, schedule_token=None):
         original = self.ids[local_index - 1]
         self.journal.set(
             original,
             "attempted",
             expected_content=self.signature,
             check_current=self._check_current,
+            schedule_token=schedule_token,
         )
         self.outcomes[original] = "attempted"
 
@@ -458,11 +483,14 @@ class Session:
             raise ValueError("Choose distinct existing local response numbers to submit.")
         if self._wave_pending.keys() & indices:
             raise UncertainSubmission("A response is already in flight.")
+        from .scheduled import require_available
+
         claimed = {index: self.ids[index - 1] for index in indices}
         slots = ",".join("?" for _ in claimed)
         try:
             with self.journal._connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
+                require_available(connection, self.identity)
                 bound = connection.execute(
                     "SELECT content FROM batches WHERE batch=?", (self.identity,)
                 ).fetchone()
