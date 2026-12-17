@@ -17,6 +17,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from time import time
 from urllib.parse import unquote, urlsplit
 
 import click
@@ -65,6 +66,8 @@ _STAR_ACTION = "| Star GFormBot"
 _STAR_LINK = "here ↗"
 _SERIAL_MODE = "One at a time (safest, submits in order)"
 _PARALLEL_MODE = "Parallel (experimental, responses can arrive out of order)"
+_SCHEDULED_MODE = "Scheduled (send over a time window)"
+_SUBMISSION_MODES = {"serial": _SERIAL_MODE, "parallel": _PARALLEL_MODE, "scheduled": _SCHEDULED_MODE}
 _START_ACCENTS = {"quick": "#d3a6ff", "new": "#6bd8a2"}
 
 
@@ -1264,6 +1267,7 @@ def _next_action(count):
         [
             _choice("submit", label),
             _choice("edit", "Review or edit responses"),
+            _choice("submission", "Configure submission"),
             _choice("export", "Export remaining responses as CSV"),
             _choice("back", "Back to start"),
         ],
@@ -1343,6 +1347,7 @@ def _validate_plan_snapshot(snapshot, payload):
         raise ValueError("The saved submission progress is invalid.")
 
     identity = batch_id(payload)
+    config._batch_identity = identity
     journal_states = Journal(identity).states()
     config._submitted_indices = sorted(
         set(submitted) | {i for i, state in journal_states.items() if state == "confirmed"}
@@ -1506,12 +1511,59 @@ def _edit_batch(config, answers, path):
     return current, rows, path
 
 
-def _submit_wizard_plan(config, answers, path, *, keep_files=False, automatic=False, preview=None):
+def _ask_schedule_window(count, window=None):
+    from .schedule_window import prompt_window
+
+    if window is not None:
+        if window.end - max(window.start, time()) >= count:
+            return window
+        _info("There's too little time left in that window. Choose a new schedule.")
+    return prompt_window(count, ask_text=_ask_text, info=_info)
+
+
+def _start_scheduled_worker():
+    from .scheduled import ensure_worker
+
     try:
+        return ensure_worker()
+    except (OSError, ValueError) as exc:
+        _info(f"Could not start scheduled submissions: {exc}")
+        _info(f"Reopen GFormBot to retry, or check {_CONTINUE_BATCHES}.")
+        return False
+
+
+def _schedule_wizard_plan(config, answers, path, *, window, keep_files, automatic):
+    from .schedule_window import Window, format_window
+    from .scheduled import enqueue
+
+    with _locked_submission(config, answers, path, interactive=False if automatic else None) as remaining:
+        if not remaining:
+            _info("All responses in this batch are already confirmed.")
+            return
+        window = _ask_schedule_window(len(remaining), window)
+        job = enqueue(config._session, config, window, keep_files=keep_files)
+    responses = "1 response" if len(remaining) == 1 else f"{len(remaining)} responses"
+    _info(f"Scheduled {responses} for {format_window(Window(job.start_at, job.end_at))}.")
+    if _start_scheduled_worker():
+        _info("You can close this terminal. GFormBot will send the responses during that window.")
+    _info(f"To check progress or cancel, open {_CONTINUE_BATCHES}.")
+
+
+def _submit_wizard_plan(
+    config, answers, path, *, keep_files=False, automatic=False, preview=None, mode=None, window=None
+):
+    try:
+        if mode == "scheduled":
+            _schedule_wizard_plan(
+                config, answers, path, window=window, keep_files=keep_files, automatic=automatic
+            )
+            return
         with _locked_submission(config, answers, path, interactive=False if automatic else None) as remaining:
             if remaining:
                 save_config(config, DEFAULT_CONFIG_NAME)
                 options = {"preview": preview} if preview is not None else {}
+                if mode is not None:
+                    options["parallel"] = mode == "parallel"
                 finished = _run_submit(config, answers=remaining, compact=automatic, **options)
             else:
                 from .execution import submission_counts
@@ -1537,14 +1589,36 @@ def _start_submission_warmup(config, count, connections, *, quick=False):
 
 def _manage_batch(config, answers, path, *, keep_files=False):
     _pending_preview(config, answers)
+    mode, window = None, None
+    if _current_submission_mode() == "scheduled":
+        _info("Scheduled submission is selected. Submit opens the time window for this batch.")
     with ExitStack() as connections:
         preview = None
         while True:
             done = set(getattr(config, "_submitted_indices", []))
             remaining = len(answers) - len(done)
-            if preview is None and remaining > 1 and _parallel_enabled():
+            current = mode or _current_submission_mode()
+            if preview is None and remaining > 1 and current == "parallel":
                 preview = _start_submission_warmup(config, remaining, connections)
             action = _next_action(remaining)
+            if action == "submission":
+                try:
+                    selected = _choose_submission_mode(current)
+                    if selected is not None:
+                        if current != selected:
+                            connections.close()
+                            preview = None
+                        window = _ask_schedule_window(remaining) if selected == "scheduled" else None
+                        mode = selected
+                        if window is None:
+                            _info(f"Submission mode for this batch is {_SUBMISSION_MODES[mode]}.")
+                        else:
+                            from .schedule_window import format_window
+
+                            _info(f"Submission window for this batch is {format_window(window)}.")
+                except PromptBack:
+                    pass
+                continue
             if action == "back":
                 _info(f"Answers kept: {clean_path(path).resolve()}")
                 _info(f"Open {_CONTINUE_BATCHES} from Start to continue.")
@@ -1572,7 +1646,10 @@ def _manage_batch(config, answers, path, *, keep_files=False):
                 _pending_preview(config, answers)
                 continue
             try:
-                _submit_wizard_plan(config, answers, path, keep_files=keep_files, preview=preview)
+                options = {"mode": mode} if mode is not None else {}
+                if current == "scheduled":
+                    options = {"mode": current, "window": window}
+                _submit_wizard_plan(config, answers, path, keep_files=keep_files, preview=preview, **options)
             except PromptBack:
                 connections.close()
                 preview = None
@@ -1612,23 +1689,35 @@ def _submission_mode_path():
     return index_path().with_name("submission-mode.json")
 
 
-def _saved_parallel_mode():
+def _saved_submission_mode():
     try:
-        return json.loads(_submission_mode_path().read_text(encoding="utf-8")) == {"mode": "parallel"}
+        settings = json.loads(_submission_mode_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return True
+        return "parallel"
     except (OSError, ValueError, RecursionError):
-        return False
+        return "serial"
+    for mode in _SUBMISSION_MODES:
+        if settings == {"mode": mode}:
+            return mode
+    return "serial"
+
+
+def _saved_parallel_mode():
+    return _saved_submission_mode() == "parallel"
+
+
+def _current_submission_mode():
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None and _PARALLEL_SUBMISSION in ctx.meta:
+        return "parallel" if ctx.meta[_PARALLEL_SUBMISSION] else "serial"
+    return _saved_submission_mode()
 
 
 def _parallel_enabled():
-    ctx = click.get_current_context(silent=True)
-    if ctx is not None and _PARALLEL_SUBMISSION in ctx.meta:
-        return ctx.meta[_PARALLEL_SUBMISSION]
-    return _saved_parallel_mode()
+    return _current_submission_mode() == "parallel"
 
 
-def _run_submit(config, *, answers=None, compact=False, preview=None):
+def _run_submit(config, *, answers=None, compact=False, preview=None, parallel=None):
     from .access import require_public_form
 
     require_public_form(config)
@@ -1637,7 +1726,8 @@ def _run_submit(config, *, answers=None, compact=False, preview=None):
 
         answers = prepare_responses(config)
     runner = _runner(config, answers)
-    if _parallel_enabled():
+    parallel = _parallel_enabled() if parallel is None else parallel
+    if parallel:
         return runner.run(compact=compact, parallel=True, preview=preview)
     return runner.run(compact=compact)
 
@@ -1647,6 +1737,7 @@ class SavedPreview:
     path: Path
     config: RunConfig
     answers: list
+    scheduled: bool = False
 
 
 @dataclass
@@ -1658,7 +1749,13 @@ class SavedDraft:
 def _saved_batches():
     from .artifacts import is_temporary_plan
     from .previews import _remembered, candidates
+    from .scheduled import active_identities
 
+    try:
+        scheduled = active_identities()
+    except (OSError, ValueError) as exc:
+        _info(f"Could not check active schedules: {exc}")
+        scheduled = set()
     matches, unreadable = [], 0
     plan_ids = set()
     remembered = set(_remembered())
@@ -1679,7 +1776,7 @@ def _saved_batches():
             if len(saved._submitted_indices) == saved.count:
                 continue
             created = datetime.fromisoformat(payload["created_at"]).timestamp()
-            matches.append((created, SavedPreview(path, saved, answers)))
+            matches.append((created, SavedPreview(path, saved, answers, identity in scheduled)))
         except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError):
             unreadable += 1
     from .ai_draft import Draft, saved_paths
@@ -1701,6 +1798,8 @@ def _batch_label(batch, created):
     else:
         saved = batch.config
         progress = f"{len(saved._submitted_indices)}/{saved.count} submitted"
+        if batch.scheduled:
+            progress += " · Scheduled"
     return f"{progress} | {datetime.fromtimestamp(created):%a, %d %b %Y %H:%M}"
 
 
@@ -2033,7 +2132,30 @@ def _wizard():
             discard_pending_input()
 
 
+def _show_scheduled_batch(job, config):
+    from .schedule_window import Window, format_time, format_window
+    from .scheduled import cancel
+
+    _info(f"Scheduled for {format_window(Window(job.start_at, job.end_at))}.")
+    _info(f"{len(config._submitted_indices)}/{job.total} submissions confirmed.")
+    _info(f"Next attempt around {format_time(job.next_at)}.")
+    if job.detail:
+        _info(job.detail)
+    action = _ask_select(
+        "Scheduled batch",
+        [_choice("back", "Back"), _choice("cancel", "Cancel scheduled submissions")],
+        default="back",
+    )
+    if action == "cancel" and _ask_confirm("Cancel the remaining scheduled submissions?"):
+        if cancel(job):
+            _info("Schedule cancelled. An in-flight submission may still finish. Saved answers are kept.")
+        else:
+            _info("That schedule is no longer active.")
+
+
 def _resume_batch():
+    from .scheduled import find
+
     while selected := _select_saved_preview():
         try:
             if isinstance(selected, SavedDraft):
@@ -2042,6 +2164,14 @@ def _resume_batch():
                 selected = SavedPreview(path, config, answers)
             else:
                 _info(f"Form: {selected.config.form_title or 'Untitled form'}")
+            identity = getattr(selected.config, "_batch_identity", None)
+            job = find(identity) if identity is not None else None
+            if job is not None:
+                if job.active:
+                    _show_scheduled_batch(job, selected.config)
+                    continue
+                if job.detail:
+                    _info(job.detail)
             try:
                 local = _matching_local_config(selected.config)
             except (OSError, ValueError):
@@ -2070,17 +2200,24 @@ def _quick_reference():
 
 def _quick_submit():
     _section("Quick submit")
-    _info("The full batch is submitted automatically when it is ready.")
+    mode = _current_submission_mode()
+    if mode == "scheduled":
+        _info("The batch will be sent automatically during the time window you choose.")
+    else:
+        _info("The full batch is submitted automatically when it is ready.")
     _info("For media questions, add observations to Extra instructions as Q12: detail; Q13: detail.")
-    url, count, message, like = prompt_steps(
+    steps = [
         lambda _: _url_prompt(completed=True),
         lambda _: _ask_number("Number of responses", completed=True),
         lambda _: _ask_text("Extra instructions (optional)", completed=True),
         lambda _: _quick_reference(),
-    )
+    ]
+    if mode == "scheduled":
+        steps.append(lambda selected: _ask_schedule_window(selected[1]))
+    url, count, message, like, *windows = prompt_steps(*steps)
     with ExitStack() as connections:
         preview = None
-        parallel = count > 1 and _parallel_enabled()
+        parallel = count > 1 and mode == "parallel"
 
         def warmup():
             nonlocal preview
@@ -2112,23 +2249,26 @@ def _quick_submit():
             console.print(Text(f"Quick submit could not finish: {exc}", style="yellow"))
         else:
             options = {"preview": preview} if preview is not None else {}
+            if windows:
+                options = {"mode": "scheduled", "window": windows[0]}
             _submit_wizard_plan(config, answers, path, automatic=True, **options)
+
+
+def _choose_submission_mode(current):
+    choice = _ask_select(
+        "Submission mode",
+        [_choice(mode, label) for mode, label in _SUBMISSION_MODES.items()] + [_choice("back", "Back")],
+        default=current,
+    )
+    return None if choice == "back" else choice
 
 
 def _submission_mode():
     try:
-        choice = _ask_select(
-            "Submission mode",
-            [
-                _choice("serial", _SERIAL_MODE),
-                _choice("parallel", _PARALLEL_MODE),
-                _choice("back", "Back"),
-            ],
-            default="parallel" if _parallel_enabled() else "serial",
-        )
+        choice = _choose_submission_mode(_current_submission_mode())
     except PromptBack:
         return
-    if choice != "back":
+    if choice is not None:
         from .locking import file_lock
         from .state import atomic_json
 
@@ -2139,9 +2279,12 @@ def _submission_mode():
                 atomic_json(path, {"mode": choice}, compact=True)
         except OSError as exc:
             raise ValueError(f"Could not save submission mode: {exc.strerror or exc}") from None
-        _info(
-            "Parallel submission selected." if choice == "parallel" else "One-at-a-time submission selected."
-        )
+        notices = {
+            "parallel": "Parallel submission selected.",
+            "serial": "One-at-a-time submission selected.",
+            "scheduled": "Scheduled submission selected. Choose a time window for each batch.",
+        }
+        _info(notices[choice])
 
 
 def _more_options():
@@ -2357,6 +2500,7 @@ def cli(ctx):
 
             ctx.meta[_UPDATE_CHECK] = start_check()
         schedule()
+        _start_scheduled_worker()
         token = wizard_navigation.set(True)
         try:
             _wizard()
@@ -2518,6 +2662,11 @@ def generate(
     """
     from .usage_reporting import schedule
 
+    if parallel is None and _saved_submission_mode() == "scheduled":
+        raise click.UsageError(
+            "Scheduled mode needs a time window. Run gformbot to schedule a batch, "
+            "or add --parallel or --serial to submit immediately."
+        )
     schedule()
     ctx = click.get_current_context()
     ctx.meta[_PARALLEL_SUBMISSION] = _saved_parallel_mode() if parallel is None else parallel
@@ -2862,7 +3011,7 @@ def doctor(check=False):
     table.add_column("Result")
     table.add_row("Python", sys.version.split()[0])
     table.add_row("Execution", "Direct HTTP")
-    table.add_row("Submission mode", _PARALLEL_MODE if _parallel_enabled() else _SERIAL_MODE)
+    table.add_row("Submission mode", _SUBMISSION_MODES[_current_submission_mode()])
     api, key = _api_settings()
     table.add_row("AI provider", api.spec.label if api is not None else "ChatGPT guest")
     table.add_row("API key", "Set (this session)" if key is not None else "None")

@@ -283,6 +283,7 @@ def test_compact_sample_and_final_menu_have_only_meaningful_actions(batch, monke
     assert menus == [
         "Submit 3 responses",
         "Review or edit responses",
+        "Configure submission",
         "Export remaining responses as CSV",
         "Back to start",
     ]
