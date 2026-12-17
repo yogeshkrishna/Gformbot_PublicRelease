@@ -1518,6 +1518,13 @@ def _ask_schedule_window(count, window=None):
         if window.end - max(window.start, time()) >= count:
             return window
         _info("There's too little time left in that window. Choose a new schedule.")
+    if _INQUIRER:
+        from functools import partial
+
+        from .schedule_picker import pick_time
+
+        picker = partial(pick_time, no_color=console.no_color)
+        return prompt_window(count, ask_text=_ask_text, info=_info, picker=picker)
     return prompt_window(count, ask_text=_ask_text, info=_info)
 
 
